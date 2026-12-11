@@ -1,6 +1,20 @@
 import type { ApiConfig } from "./multica-api.js";
 export interface RelayConfig extends ApiConfig {
-  bugRoute?: ApiConfig & { botUserId: string; slackReactionToken: string };
+  bugRoute?: ApiConfig & {
+    botUserId: string;
+    slackReactionToken: string;
+    allowedSenderIds?: Set<string>;
+    allowAllSenders?: boolean;
+  };
+  progressRoute?: ApiConfig & {
+    botUserId: string;
+    signingSecret: string;
+    allowedChannelIds: Set<string>;
+    allowAllChannels: boolean;
+    allowedSenderIds?: Set<string>;
+    allowAllSenders?: boolean;
+    slackReactionToken?: string;
+  };
   signingSecret: string;
   teamId: string;
   ownerSlackUserId: string;
@@ -53,7 +67,56 @@ export function loadRelayConfig(
     !/^[UW][A-Z0-9]+$/u.test(env.SLACK_BUG_BOT_USER_ID!.trim()) ||
     targetUserIds.has(env.SLACK_BUG_BOT_USER_ID!.trim())))
     throw new Error("invalid_bug_route_config");
+  const bugAllowedSenders = bugEnabled && env.SLACK_BUG_ALLOWED_SENDER_IDS?.trim()
+    ? policyIds(env.SLACK_BUG_ALLOWED_SENDER_IDS)
+    : undefined;
+  const progressKeys = ["SLACK_PROGRESS_BOT_USER_ID", "SLACK_PROGRESS_SIGNING_SECRET", "SLACK_PROGRESS_CHANNEL_ID", "MULTICA_PROGRESS_WORKSPACE_ID", "MULTICA_PROGRESS_PROJECT_ID", "MULTICA_PROGRESS_AGENT_ID"];
+  const progressEnabled = progressKeys.some(key => env[key]?.trim());
+  let progressChannels: { ids: Set<string>; all: boolean } | undefined;
+  let progressAllowedSenders: { ids: Set<string>; all: boolean } | undefined;
+  if (progressEnabled) {
+    if (
+      progressKeys.some(key => !env[key]?.trim()) ||
+      !/^[UW][A-Z0-9]+$/u.test(env.SLACK_PROGRESS_BOT_USER_ID!.trim()) ||
+      targetUserIds.has(env.SLACK_PROGRESS_BOT_USER_ID!.trim()) ||
+      env.SLACK_PROGRESS_BOT_USER_ID!.trim() === env.SLACK_BUG_BOT_USER_ID?.trim()
+    )
+      throw new Error("invalid_progress_route_config");
+    try {
+      progressChannels = policyIds(env.SLACK_PROGRESS_CHANNEL_ID!);
+    } catch {
+      throw new Error("invalid_progress_route_config");
+    }
+    if (!progressChannels.all && [...progressChannels.ids].some(id => !/^C[A-Z0-9]+$/u.test(id)))
+      throw new Error("invalid_progress_route_config");
+    if (env.SLACK_PROGRESS_ALLOWED_SENDER_IDS?.trim()) {
+      progressAllowedSenders = policyIds(env.SLACK_PROGRESS_ALLOWED_SENDER_IDS);
+    }
+  }
+  const progressReactionToken =
+    [env.SLACK_PROGRESS_BOT_TOKEN, env.SLACK_INTERN_BOT_TOKEN]
+      .map((s) => (s ?? "").trim())
+      .find((s) => s.length > 0);
   return {
+    ...(progressEnabled && progressChannels ? { progressRoute: {
+      botUserId: required(env, "SLACK_PROGRESS_BOT_USER_ID"),
+      signingSecret: required(env, "SLACK_PROGRESS_SIGNING_SECRET"),
+      allowedChannelIds: progressChannels.ids,
+      allowAllChannels: progressChannels.all,
+      ...(progressAllowedSenders ? {
+        allowedSenderIds: progressAllowedSenders.ids,
+        allowAllSenders: progressAllowedSenders.all,
+      } : {}),
+      ...(progressReactionToken ? { slackReactionToken: progressReactionToken } : {}),
+      multicaApiBaseUrl: https(required(env, "MULTICA_API_BASE_URL")),
+      multicaApiToken: required(env, "MULTICA_API_TOKEN"),
+      multicaWorkspaceId: required(env, "MULTICA_PROGRESS_WORKSPACE_ID"),
+      multicaProjectId: required(env, "MULTICA_PROGRESS_PROJECT_ID"),
+      multicaAssigneeType: "agent" as const,
+      multicaAssigneeId: required(env, "MULTICA_PROGRESS_AGENT_ID"),
+      multicaThreadScopeId: "progress:" + required(env, "MULTICA_PROGRESS_AGENT_ID"),
+      multicaLegacyAgentId: undefined,
+    } } : {}),
     ...(bugEnabled ? { bugRoute: {
       botUserId: required(env, "SLACK_BUG_BOT_USER_ID"),
       multicaApiBaseUrl: https(required(env, "MULTICA_API_BASE_URL")),
@@ -65,6 +128,10 @@ export function loadRelayConfig(
       multicaThreadScopeId: "bug:" + required(env, "MULTICA_BUG_AGENT_ID"),
       multicaLegacyAgentId: undefined,
       slackReactionToken: required(env, "SLACK_BOT_TOKEN"),
+      ...(bugAllowedSenders ? {
+        allowedSenderIds: bugAllowedSenders.ids,
+        allowAllSenders: bugAllowedSenders.all,
+      } : {}),
     } } : {}),
     signingSecret: required(env, "SLACK_SIGNING_SECRET"),
     teamId: required(env, "SLACK_TEAM_ID"),

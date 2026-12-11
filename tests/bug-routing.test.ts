@@ -16,12 +16,22 @@ const env = {
   RELAY_CONSUMER_URL: "https://relay.test/api/queue/consume",
 };
 const root = { type: "message", channel: "C1", user: "U2", ts: "100.000001", text: "<@UBUG> investigate" };
-function request(event: unknown) {
-  const body = JSON.stringify({ type: "event_callback", team_id: "T1", event });
+function request(
+  event: unknown,
+  signingSecret = "test",
+  path = "/api/slack/events",
+  authorizations?: Array<{ is_bot: boolean; user_id: string }>,
+) {
+  const body = JSON.stringify({
+    type: "event_callback",
+    team_id: "T1",
+    ...(authorizations ? { authorizations } : {}),
+    event,
+  });
   const ts = String(Math.floor(Date.now() / 1000));
-  return new Request("https://relay.test/api/slack/events", { method: "POST", body, headers: {
+  return new Request("https://relay.test" + path, { method: "POST", body, headers: {
     "x-slack-request-timestamp": ts,
-    "x-slack-signature": "v0=" + createHmac("sha256", "test").update(`v0:${ts}:${body}`).digest("hex"),
+    "x-slack-signature": "v0=" + createHmac("sha256", signingSecret).update(`v0:${ts}:${body}`).digest("hex"),
   } });
 }
 function fixture(options: { beforeAuth?: () => void; reactionFailure?: string; identity?: { team_id: string; user_id: string; bot_id?: string } } = {}) {
@@ -85,9 +95,20 @@ function fixture(options: { beforeAuth?: () => void; reactionFailure?: string; i
     }
     throw new Error(`unexpected ${url.pathname}`);
   };
-  const admit = async (event: unknown, config = env) => acceptSlack(request(event), config, fetcher);
-  const consume = async (body: unknown, config = env) => consumeQueue(new Request(env.RELAY_CONSUMER_URL, { method: "POST", body: JSON.stringify(body) }), config, fetcher);
-  return { queued, kv, issues, comments, runs, slackActors, reactionAdds, reactions, admit, consume,
+  const admit = async (event: unknown, config: NodeJS.ProcessEnv = env) => acceptSlack(request(event), config, fetcher);
+  const admitProgress = async (
+    event: unknown,
+    config: NodeJS.ProcessEnv,
+    authorizations?: Array<{ is_bot: boolean; user_id: string }>,
+  ) =>
+    acceptSlack(
+      request(event, "progress-secret", "/api/slack/progress", authorizations),
+      config,
+      fetcher,
+      "progress",
+    );
+  const consume = async (body: unknown, config: NodeJS.ProcessEnv = env) => consumeQueue(new Request(env.RELAY_CONSUMER_URL, { method: "POST", body: JSON.stringify(body) }), config, fetcher);
+  return { queued, kv, issues, comments, runs, slackActors, reactionAdds, reactions, fetcher, admit, admitProgress, consume,
     loseCreateResponse() { loseCreate = true; hideSearch = true; },
     restoreSearch() { loseCreate = false; hideSearch = false; },
   };
@@ -255,5 +276,157 @@ describe("Bug and Review routes", () => {
     expect(f.runs[0].status).toBe("running");
     await f.admit({ ...root, ts: "103.000001", thread_ts: root.ts, text: "<@UBUG> extra detail" });
     expect(await (await f.consume(f.queued[2]?.body)).json()).toMatchObject({ action: "comment_persisted" });
+  });
+  it("restricts Bug route senders via SLACK_BUG_ALLOWED_SENDER_IDS without blocking Review senders", async () => {
+    const restrictedEnv = { ...env, SLACK_ALLOWED_SENDER_IDS: "all", SLACK_BUG_ALLOWED_SENDER_IDS: "U1,U2" };
+    const f = fixture();
+    expect(await (await f.admit({ ...root, user: "U3" }, restrictedEnv)).json())
+      .toMatchObject({ action: "ignored", reason: "not_allowed" });
+    expect(await (await f.admit({ ...root, user: "U3", text: "<@UBUG> cancel" }, restrictedEnv)).json())
+      .toMatchObject({ action: "ignored", reason: "not_allowed" });
+    expect(await (await f.admit({ ...root, user: "U3", text: "<@U1> review" }, restrictedEnv)).json())
+      .toMatchObject({ action: "accepted" });
+    expect(await (await f.admit({ ...root, user: "U2", ts: "101.000001" }, restrictedEnv)).json())
+      .toMatchObject({ action: "accepted" });
+    expect(f.queued.map(x => [x.body.routeId, x.body.senderUserId])).toEqual([
+      ["review", "U3"], ["bug", "U2"],
+    ]);
+    expect(await (await f.consume(f.queued[1]!.body, restrictedEnv)).json()).toMatchObject({ action: "created" });
+  });
+  it("enforces tightened SLACK_BUG_ALLOWED_SENDER_IDS during queue consumption and fails closed on invalid IDs", async () => {
+    const f = fixture();
+    await f.admit({ ...root, user: "U3" });
+    expect(f.queued).toHaveLength(1);
+    const tightened = { ...env, SLACK_BUG_ALLOWED_SENDER_IDS: "U1,U2" };
+    expect(await (await f.consume(f.queued[0]!.body, tightened)).json())
+      .toMatchObject({ action: "ignored", reason: "policy_changed" });
+    expect(f.issues).toHaveLength(0);
+    expect((await f.admit(root, { ...env, SLACK_BUG_ALLOWED_SENDER_IDS: "bad-id" })).status).toBe(500);
+  });
+});
+
+const progressEnv = {
+  ...env,
+  SLACK_PROGRESS_BOT_USER_ID: "UPROGRESS",
+  SLACK_PROGRESS_SIGNING_SECRET: "progress-secret",
+  SLACK_PROGRESS_CHANNEL_ID: "C1",
+  MULTICA_PROGRESS_WORKSPACE_ID: "progress-ws",
+  MULTICA_PROGRESS_PROJECT_ID: "progress-project",
+  MULTICA_PROGRESS_AGENT_ID: "progress-agent",
+};
+
+describe("rica-intern route", () => {
+  it("isolates a progress mention from Rbot and Review in the same thread", async () => {
+    const f = fixture();
+    const mentioned = { ...root, type: "app_mention", text: "<@UPROGRESS> 哪些需要补证" };
+    expect(await (await f.admitProgress(mentioned, progressEnv)).json()).toMatchObject({ action: "accepted" });
+    expect(f.queued[0]?.body).toMatchObject({ routeId: "progress", taskType: "progress_update" });
+    await f.admit({ ...root, type: "app_mention" }, progressEnv);
+    expect(f.queued[0]!.headers.get("Upstash-Deduplication-Id")).not.toBe(f.queued[1]!.headers.get("Upstash-Deduplication-Id"));
+    expect(await (await f.consume(f.queued[0]!.body, progressEnv)).json()).toMatchObject({ action: "created" });
+    expect(f.issues[0]).toMatchObject({ workspace_id: "progress-ws", project_id: "progress-project", assignee_id: "progress-agent" });
+    expect(f.reactionAdds).toHaveLength(0);
+    expect(f.slackActors).toHaveLength(0);
+  });
+  it("accepts only signed mentions in the configured channel", async () => {
+    const f = fixture();
+    const event = { ...root, type: "app_mention", text: "<@UPROGRESS> 进度" };
+    expect((await f.admitProgress({ ...event, channel: "C2" }, progressEnv)).status).toBe(200);
+    expect((await f.admitProgress({ ...event, type: "message" }, progressEnv)).status).toBe(200);
+    expect(await (await acceptSlack(request(event), progressEnv, vi.fn(), "progress")).json()).toMatchObject({ error: "invalid_slack_signature" });
+    expect(f.queued).toHaveLength(0);
+  });
+  it("rejects partial configuration and stale queued targets", async () => {
+    const f = fixture();
+    const event = { ...root, type: "app_mention", text: "<@UPROGRESS> 进度" };
+    expect((await f.admitProgress(event, { ...progressEnv, MULTICA_PROGRESS_AGENT_ID: "" })).status).toBe(500);
+    await f.admitProgress(event, progressEnv);
+    expect(await (await f.consume(f.queued[0]!.body, { ...progressEnv, MULTICA_PROGRESS_AGENT_ID: "changed" })).json())
+      .toMatchObject({ action: "ignored", reason: "route_changed" });
+    expect(f.issues).toHaveLength(0);
+  });
+  it("accepts DM messages without @mention for both Rbot and RIntern while preventing cross-DM leaks and enforcing sender allowlists", async () => {
+    const f = fixture();
+    const dmEnv = {
+      ...progressEnv,
+      SLACK_ALLOWED_CHANNEL_IDS: "C1",
+      SLACK_BUG_ALLOWED_SENDER_IDS: "U1,U2",
+      SLACK_PROGRESS_CHANNEL_ID: "all",
+      SLACK_PROGRESS_ALLOWED_SENDER_IDS: "U1",
+    };
+
+    // 1. Rbot DM without @mention from allowed sender U2 WITH bot authorization -> accepted & created
+    const rbotDm = { ...root, channel: "D12345", channel_type: "im", user: "U2", text: "帮我查下这个退款报错" };
+    const rbotReq = request(rbotDm, "test", "/api/slack/events", [{ is_bot: true, user_id: "UBUG" }]);
+    expect(await (await acceptSlack(rbotReq, dmEnv, f.fetcher)).json()).toMatchObject({ action: "accepted" });
+    expect(f.queued[0]?.body).toMatchObject({ routeId: "bug", taskType: "bug_resolver", mention: { type: "user", id: "UBUG" } });
+    expect(await (await f.consume(f.queued[0]!.body, dmEnv)).json()).toMatchObject({ action: "created" });
+
+    // 1b. User-event DM to a coworker or to RIntern (NO bot authorization for UBUG) -> MUST NOT leak into Rbot even when mentioning <@UBUG>!
+    const otherDmReq = request(
+      { ...rbotDm, channel: "D99999", user: "U1", ts: "100.500001", text: "让 <@UBUG> 明天看看这个" },
+      "test",
+      "/api/slack/events",
+      [{ is_bot: false, user_id: "U1" }],
+    );
+    expect(await (await acceptSlack(otherDmReq, dmEnv, f.fetcher)).json()).toMatchObject({ action: "ignored", reason: "not_addressed" });
+
+    // 1c. Real 1:1 Rbot DM mentioning @Rica or @subteam stays on bug route (not hijacked to review)
+    const rbotDmMentioningOwner = request(
+      { ...rbotDm, ts: "100.600001", text: "帮 <@U1> 和 <!subteam^S1> 查下线上报错" },
+      "test",
+      "/api/slack/events",
+      [{ is_bot: true, user_id: "UBUG" }],
+    );
+    expect(await (await acceptSlack(rbotDmMentioningOwner, dmEnv, f.fetcher)).json()).toMatchObject({ action: "accepted" });
+    expect(f.queued.at(-1)?.body).toMatchObject({ routeId: "bug", taskType: "bug_resolver" });
+
+    // 2. Rbot DM from unauthorized sender U3 -> blocked
+    const rbotUnauthReq = request(
+      { ...rbotDm, user: "U3", ts: "101.000001" },
+      "test",
+      "/api/slack/events",
+      [{ is_bot: true, user_id: "UBUG" }],
+    );
+    expect(await (await acceptSlack(rbotUnauthReq, dmEnv, f.fetcher)).json())
+      .toMatchObject({ action: "ignored", reason: "not_allowed" });
+
+    // 3. RIntern DM without @mention from allowed sender U1 WITH bot authorization -> accepted & created (plus 👀 reaction when SLACK_INTERN_BOT_TOKEN set)
+    const fIntern = fixture({ identity: { team_id: "T1", user_id: "UPROGRESS", bot_id: "BPROG" } });
+    const internDmEnv = { ...dmEnv, SLACK_INTERN_BOT_TOKEN: "intern-bot-token" };
+    const internDm = { ...root, channel: "D67890", channel_type: "im", user: "U1", text: "帮我起草一份新机型 GTM 文案" };
+    expect(
+      await (await fIntern.admitProgress(internDm, internDmEnv, [{ is_bot: true, user_id: "UPROGRESS" }])).json(),
+    ).toMatchObject({ action: "accepted" });
+    expect(fIntern.queued[0]?.body).toMatchObject({ routeId: "progress", taskType: "progress_update", mention: { type: "user", id: "UPROGRESS" } });
+    expect(await (await fIntern.consume(fIntern.queued[0]!.body, internDmEnv)).json()).toMatchObject({ action: "created" });
+    expect(fIntern.reactionAdds).toHaveLength(1);
+    expect(fIntern.slackActors[0]).toBe("Bearer intern-bot-token");
+
+    // 3b. Progress DM without bot authorization -> ignored
+    expect(
+      await (await fIntern.admitProgress({ ...internDm, ts: "101.500001" }, internDmEnv, [{ is_bot: false, user_id: "U1" }])).json(),
+    ).toMatchObject({ action: "ignored" });
+
+    // 3c. P0-2 regression: progress_update message recovered after KV miss (lost create response)
+    const fRecovery = fixture();
+    fRecovery.loseCreateResponse();
+    await fRecovery.admitProgress(internDm, internDmEnv, [{ is_bot: true, user_id: "UPROGRESS" }]);
+    expect((await fRecovery.consume(fRecovery.queued[0]!.body, internDmEnv)).status).toBe(503);
+    fRecovery.restoreSearch();
+    // Clear message envelope/state KV entry to force readTaskMessage() recovery from Multica issue description
+    for (const k of [...fRecovery.kv.keys()]) fRecovery.kv.delete(k);
+    expect(await (await fRecovery.consume(fRecovery.queued[0]!.body, internDmEnv)).json()).toMatchObject({ action: "created" });
+
+    // 4. RIntern DM from unauthorized sender U2 -> blocked
+    expect(
+      await (await f.admitProgress({ ...internDm, user: "U2", ts: "102.000001" }, dmEnv, [{ is_bot: true, user_id: "UPROGRESS" }])).json(),
+    ).toMatchObject({ action: "ignored", reason: "not_allowed" });
+
+    // 5. RIntern with SLACK_PROGRESS_CHANNEL_ID=all works in any C... channel with app_mention, ignores plain message
+    const anyChMention = { ...root, type: "app_mention", channel: "C99999", user: "U1", text: "<@UPROGRESS> 总结这个 thread" };
+    expect(await (await f.admitProgress(anyChMention, dmEnv)).json()).toMatchObject({ action: "accepted" });
+    expect(await (await f.admitProgress({ ...anyChMention, type: "message", ts: "103.000001" }, dmEnv)).json())
+      .toMatchObject({ action: "ignored" });
   });
 });

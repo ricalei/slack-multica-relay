@@ -30,7 +30,7 @@ import {
 } from "./task-presentation.js";
 
 interface SlackEventBase {
-  routeId?: "review" | "bug";
+  routeId?: "review" | "bug" | "progress";
   routeTarget?: string;
   teamId: string;
   channelId: string;
@@ -42,7 +42,7 @@ interface SlackEventBase {
   filesTruncated?: boolean;
 }
 export interface SlackMentionEvent extends SlackEventBase {
-  taskType?: "mention_review" | "bug_resolver";
+  taskType?: "mention_review" | "bug_resolver" | "progress_update";
   mention: MentionMatch;
   operation?: "dispatch" | "cancel";
 }
@@ -196,7 +196,10 @@ export async function routeSlackThreadEvent(
     const finish = async (
       action: "created" | "comment_persisted" | "duplicate",
     ): Promise<ThreadRouteResult> => {
-      if (event.routeId === "bug" && action !== "duplicate") {
+      if (
+        (event.routeId === "bug" || (event.routeId === "progress" && Boolean(config.slackReactionToken))) &&
+        action !== "duplicate"
+      ) {
         try {
           if (!config.slackReactionToken || !config.slackBotUserId) throw new Error("missing_bot_identity");
           await addSlackEyes(config.slackReactionToken, event.teamId, config.slackBotUserId,

@@ -188,7 +188,7 @@ export interface RecoveredMessage {
   channelId: string;
   threadTs: string;
   messageTs: string;
-  taskType?: "mention_review" | "bug_resolver" | "release_approval";
+  taskType?: "mention_review" | "bug_resolver" | "progress_update" | "release_approval";
   releaseApproval?: {
     version: string;
     prUrl: string;
@@ -252,7 +252,9 @@ export function readTaskMessage(description: string): RecoveredMessage {
       throw new Error("invalid_thread_state");
   } else if (
     event.taskType !== undefined &&
-    event.taskType !== "mention_review" && event.taskType !== "bug_resolver"
+    event.taskType !== "mention_review" &&
+    event.taskType !== "bug_resolver" &&
+    event.taskType !== "progress_update"
   )
     throw new Error("invalid_thread_state");
   return event as unknown as RecoveredMessage;

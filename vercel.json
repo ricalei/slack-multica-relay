@@ -4,6 +4,12 @@
     "api/slack/events.ts": {
       "maxDuration": 10
     },
+    "api/slack/progress.ts": {
+      "maxDuration": 10
+    },
+    "api/slack/interactivity.ts": {
+      "maxDuration": 15
+    },
     "api/queue/consume.ts": {
       "maxDuration": 60
     },
