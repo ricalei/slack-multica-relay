@@ -299,3 +299,163 @@ describe("signed personal ingress", () => {
     expect(f.items()[0].status).toBe("running");
   });
 });
+
+describe("Personal Chief message context", () => {
+  const file = { id: "F123", name: "截图.png", mimetype: "image/png", filetype: "png", size: 2048,
+    permalink: "https://team.slack.com/files/U1/F123/image.png", url_private: "https://files.slack.com/files-pri/T1-F123/image.png" };
+  const attachment = { text: "实测付款按钮禁用 <@U1>", title: "反馈", fallback: "转发", channel_id: "C1", ts: "99.001",
+    from_url: "https://team.slack.com/archives/C1/p99001", original_url: "https://team.slack.com/archives/C1/p99001" };
+  const context = {
+    files: [{ ...file, url_private: file.url_private + "?sig=discarded#fragment",
+      headers: { authorization: "discarded" }, token: "discarded", preview: "discarded" }],
+    attachments: [{ ...attachment, blocks: [{ text: "discarded" }], author_name: "discarded" }],
+  };
+  const issueData = (description: string) => JSON.parse(description.split("\n")[1]);
+
+  it.each(["dm", "mention", "eyes"])("delivers only bounded, safe %s fields to Chief", async kind => {
+    const f = fixture();
+    if (kind === "eyes") {
+      f.state.original = { ...mention, ...context };
+      await f.admit({ ...eyes, item: { ...eyes.item, channel: "C1" } });
+    } else await f.admit({ ...(kind === "dm" ? dm : mention), ...context }, auth);
+    expect((await f.consume()).status).toBe(200);
+    expect((await f.consume()).status).toBe(200);
+    expect(f.issues).toHaveLength(1);
+    const description = f.issues[0].description;
+    for (const data of [f.items()[0], issueData(description)]) {
+      expect(data.files).toEqual([file]);
+      expect(data.attachments).toEqual([attachment]);
+    }
+    expect(description).not.toContain("<@U1>");
+    expect(JSON.stringify([f.queue, [...f.kv], f.issues, f.slack])).not.toContain("discarded");
+    expect(JSON.stringify([f.slack, await f.ledger.listOpen()])).not.toContain(file.url_private);
+  });
+
+  it.each(["dm", "mention", "eyes"])("scans %s before count limits, clipping and JSON escaping", async kind => {
+    for (const secret of ["xoxb-" + "Z".repeat(32), env.CHIEF_REVIEW_CALLBACK_TOKEN, "Bearer\t" + "Z".repeat(32)]) {
+      for (const input of [
+        { files: [{ ...file, name: "x".repeat(300) + secret }] },
+        { attachments: [{ text: "x".repeat(3000) + secret }] },
+        { attachments: [...Array(5).fill(attachment), { fallback: secret }] },
+      ]) {
+        const f = fixture();
+        if (kind === "eyes") {
+          f.state.original = { ...mention, ...input };
+          await f.admit(eyes);
+        } else await f.admit({ ...(kind === "dm" ? dm : mention), ...input }, auth);
+        expect((await f.consume()).status).toBe(200);
+        expect(f.items()[0]).toMatchObject({ blocked: true, text: "", status: "awaiting_owner" });
+        expect(f.items()[0].attachments).toBeUndefined();
+        expect(f.items()[0].files).toBeUndefined();
+        expect(f.issues).toEqual([]);
+        expect(JSON.stringify([f.slack, f.queue, [...f.kv]])).not.toContain(secret.slice(-20));
+      }
+    }
+  });
+
+  it("limits oversized forwards and file metadata even with multibyte and escaped characters", async () => {
+    const f = fixture();
+    await f.admit({ ...dm, text: "", files: Array(6).fill({ ...file, name: "图".repeat(500) }),
+      attachments: Array(6).fill({ title: "图".repeat(400), text: "正文".repeat(3000), fallback: "@".repeat(4000) }) }, auth);
+    expect(Buffer.byteLength(JSON.stringify(f.queue[0]))).toBeLessThan(48 * 1024);
+    expect((await f.consume()).status).toBe(200);
+    const data = issueData(f.issues[0].description);
+    expect(data.files).toHaveLength(5);
+    expect(data.files[0].name.length).toBeLessThanOrEqual(256);
+    expect(data.attachments).toHaveLength(5);
+    expect(data.attachments[0].text).toContain("正文");
+    expect(Object.values(data.attachments[0]).join("").length).toBeLessThanOrEqual(2000);
+    expect(Buffer.byteLength(f.issues[0].description)).toBeLessThan(48 * 1024);
+  });
+
+  it("keeps Slack thread coordinates but drops signatures, non-Slack downloads and forged DM provenance", async () => {
+    const f = fixture();
+    const thread = attachment.from_url + "?thread_ts=91.000001&cid=C1";
+    await f.admit({ ...mention, attachments: [{ from_url: thread + "&sig=discarded#discarded" }],
+      files: [{ id: "F1", ownerDm: true, url_private: "https://files.slack.com.example.org/discarded" }] });
+    await f.consume();
+    const data = issueData(f.issues[0].description);
+    expect(data.attachments).toEqual([{ from_url: thread }]);
+    expect(data.files).toEqual([{ id: "F1" }]);
+    expect(JSON.stringify([f.queue, [...f.kv], f.issues])).not.toContain("discarded");
+  });
+
+  it("carries new images in Owner thread replies once and blocks sensitive follow-ups", async () => {
+    const f = fixture();
+    await f.admit(mention); await f.consume();
+    const reply = { ...dm, ts: "101.001", thread_ts: f.posts[0].ts, text: "", ...context };
+    await f.admit(reply, auth); await f.consume(); await f.consume();
+    expect(f.issues).toHaveLength(2);
+    expect(issueData(f.issues[1].description)).toMatchObject({ files: [{ ...file, ownerDm: true }], attachments: [attachment] });
+    await f.admit({ ...reply, ts: "102.001", attachments: [{ text: env.CHIEF_CALLBACK_TOKEN }] }, auth);
+    await f.consume();
+    expect(f.items()[0].blocked).toBe(true);
+    expect(f.issues).toHaveLength(2);
+    expect(JSON.stringify([f.slack, f.queue, [...f.kv]])).not.toContain(env.CHIEF_CALLBACK_TOKEN);
+  });
+
+  it("keeps old ledger entries usable on handoff without reading a DM", async () => {
+    const f = fixture();
+    await f.admit(dm, auth); await f.consume();
+    const item = f.items()[0];
+    expect(item.files).toBeUndefined();
+    expect(item.attachments).toBeUndefined();
+    await f.click({ type: "block_actions", team: { id: "T1" }, user: { id: "U1" }, channel: { id: "D1" },
+      message: { ts: item.dmMessageTs }, actions: [{ action_id: "chief_item_handoff", value: item.id + ":1" }] });
+    await f.consume();
+    expect(issueData(f.issues[1].description)).toMatchObject({ text: dm.text, revision: 2 });
+    expect(f.slack.some(s => s.method === "reactions.get" || s.method === "conversations.history")).toBe(false);
+  });
+
+  it("keeps Chief unfurls and private file URLs out of the Router payload", async () => {
+    const f = fixture();
+    await f.admit({ ...pr, ...context }); await f.consume();
+    expect(f.issues[0].assignee_id).toBe("review-agent");
+    expect(f.issues[0].description).not.toContain(attachment.text.slice(0, 5));
+    expect(f.issues[0].description).not.toContain(file.url_private);
+  });
+});
+
+describe("Chief attachment isolation", () => {
+  const credential = "xoxb-" + "Z".repeat(32);
+  const attachments = [{ fallback: credential }];
+
+  it.each(["dm", "mention", "eyes"])("blocks signed download links repeated in %s fallback", async kind => {
+    const f = fixture();
+    const signature = "do-not-copy-this-signature";
+    const link = "https://files.slack.com/files-pri/T1-F1/image.png?sig=" + signature;
+    const input = { attachments: [{ original_url: link, fallback: "截图 <" + link + "|图>" }] };
+    if (kind === "eyes") {
+      f.state.original = { ...mention, ...input };
+      await f.admit(eyes);
+    } else await f.admit({ ...(kind === "dm" ? dm : mention), ...input }, auth);
+    await f.consume();
+    expect(JSON.stringify([f.slack, f.queue, [...f.kv], f.issues])).not.toContain(signature);
+    expect(f.items()[0].blocked).toBe(true);
+    expect(f.issues).toHaveLength(0);
+  });
+
+  it("drops blocked Chief metadata without losing the independently authorized Router PR or follow-up", async () => {
+    const f = fixture();
+    await f.admit({ ...pr, attachments }); await f.consume();
+    await f.admit({ ...mention, ts: "101.001", thread_ts: pr.ts, attachments }); await f.consume();
+    expect(f.issues.map(i => i.assignee_id)).toEqual(["review-agent"]);
+    expect(f.comments).toHaveLength(1);
+    expect(JSON.stringify([f.slack, f.queue, [...f.kv], f.issues, f.comments])).not.toContain(credential);
+  });
+
+  it("does not let eyes-first attachment blocking suppress a signed release", async () => {
+    const f = fixture({ SLACK_RELEASE_APPROVAL_CHANNEL_ID: "C1", SLACK_RELEASE_APPROVAL_BOT_ID: "B1",
+      SLACK_RELEASE_APPROVAL_APP_ID: "A1" });
+    const release = { ...mention, app_id: "A1", bot_id: "B1", attachments,
+      text: "RELEASE APPROVAL REQUIRED\nVERSION v1.2.3\nSTATUS WAITING FOR APPROVAL\n版本 PR： <https://github.com/org/repo/pull/1|v1.2.3>" };
+    f.state.original = release;
+    await f.admit({ ...eyes, item: { ...eyes.item, channel: "C1" } }); await f.consume();
+    expect(f.items()[0].blocked).toBe(true);
+    await f.admit(release); await f.consume(); await f.consume();
+    expect(f.issues.map(i => i.assignee_id)).toEqual(["review-agent"]);
+    expect(f.items()[0]).toMatchObject({ entryType: "release", status: "running", executor: "review" });
+    expect(f.posts).toHaveLength(1);
+    expect(JSON.stringify([f.slack, f.queue, [...f.kv], f.issues])).not.toContain(credential);
+  });
+});

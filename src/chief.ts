@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import type { RelayConfig } from "./config.js";
-import { ChiefLedger, applyAction, chiefTarget, finished, idPattern, newItem, tsPattern,
+import { ChiefLedger, applyAction, chiefTarget, finished, idPattern, messageContext, newItem, tsPattern,
   type LedgerItem, type OwnerAction, type Source } from "./chief-ledger.js";
 import { openOwnerDm, recoverParent, syncCard } from "./chief-dm.js";
 import { enqueue } from "./queue.js";
@@ -31,17 +31,23 @@ export function canLogBot(e: SlackThreadEvent, c: RelayConfig) {
 
 export function tagPersonal(event: SlackThreadEvent, body: Record<string, unknown>, c: RelayConfig) {
   const raw = record(body.event) ? body.event : {};
-  if (hasSecret(event.text, c) || hasSecret(JSON.stringify(event.files ?? []), c)) {
+  // Router keeps its compact file contract. Only Chief consumes the extra context.
+  const context = event.operation === "cancel" || event.taskType === "release_approval" ? {} : messageContext(raw, c);
+  if (hasSecret(event.text, c) || hasSecret(JSON.stringify(event.files ?? []), c) ||
+      (context.blocked && event.threadTs === event.messageTs && !hasGitHubPrUrl(event.text))) {
     return { routeId: "chief", target: chiefTarget(c), teamId: event.teamId, user: c.ownerSlackUserId,
       kind: "redacted", channel: event.channelId, stamp: event.messageTs, thread: event.threadTs,
       requester: event.senderUserId, channelType: raw.channel_type };
   }
   return { ...event, chiefTarget: chiefTarget(c), channelType: raw.channel_type,
+    ...(context.blocked ? { files: undefined, chiefContext: { blocked: true } }
+      : context.files || context.attachments ? { chiefContext: context } : {}),
     external: body.is_ext_shared_channel === true ||
       [raw.user_team, raw.source_team, raw.team].some(t => t !== undefined && t !== c.teamId) };
 }
 
-type Tagged = SlackThreadEvent & { chiefTarget?: string; channelType?: string; external?: boolean };
+type Tagged = SlackThreadEvent & { chiefTarget?: string; channelType?: string; external?: boolean;
+  chiefContext?: ReturnType<typeof messageContext> };
 export function personalAdmitted(event: Tagged, c: RelayConfig): boolean {
   if (event.chiefTarget !== undefined && (!c.chief || event.routeId !== "review" ||
       event.chiefTarget !== chiefTarget(c))) return false;
@@ -124,8 +130,10 @@ export async function acceptPersonal(body: Record<string, unknown>, e: Record<st
       publish = beforeDeadline(fetchImpl, start + 2600);
     }
     const key = "dm:" + messageId(c, e.channel, e.ts);
+    const context = messageContext(e, c);
     return enqueue({ ...base, kind: "dm", channel: e.channel, stamp: e.ts, thread: e.thread_ts ?? e.ts,
-      ...(hasSecret(String(e.text), c) ? { text: "", blocked: true } : { text: e.text }), bot }, key, "dm:" + e.channel, c, start, publish);
+      ...(context.blocked || hasSecret(String(e.text), c) ? { text: "", blocked: true } : { text: e.text, ...context }),
+      bot }, key, "dm:" + e.channel, c, start, publish);
   }
   if (typeof e.channel === "string" && e.channel.startsWith("D")) return skipDm("invalid_channel");
   if (typeof e.text === "string" && findTargetMention(e.text, new Set([bot]), new Set())) return;
@@ -171,9 +179,9 @@ export async function startChief(c: RelayConfig, ledger: ChiefLedger, item: Ledg
   const target = c.chief!;
   const marker = "<!-- chief:" + digest([ledger.prefix, item.id, item.revision].join(":")) + " -->";
   const title = "Personal Chief " + item.id.slice(0, 16) + " #" + item.revision;
-  const { id, revision, entryType, requesterId, permalink, text, notes, summary, manualOnly } = item;
+  const { id, revision, entryType, requesterId, permalink, text, files, attachments, notes, summary, manualOnly } = item;
   const description = marker + "\n" + JSON.stringify({ id, revision, entryType, requesterId, permalink,
-    text: text.slice(0, 8000), notes: notes.slice(-5), previousDraft: item.previousDraft, summary, manualOnly })
+    text: text.slice(0, 8000), files, attachments, notes: notes.slice(-5), previousDraft: item.previousDraft, summary, manualOnly })
     .replaceAll("<", "\\u003c").replaceAll(">", "\\u003e").replaceAll("@", "\\u0040");
   assertSafe(description, c);
   let issue = await findIssue(target, marker, fetchImpl);
@@ -246,7 +254,7 @@ export async function deliverReviewOrChief(event: Tagged, c: RelayConfig, fetchI
     const release = event.taskType === "release_approval";
     const bot = !release && event.senderType === "bot";
     const { channelId, messageTs, threadTs, text } = event;
-    if (!item || (item.entryType === "eyes" && !item.blocked)) {
+    if (!item || (item.entryType === "eyes" && (!item.blocked || item.attachmentBlocked))) {
       const trusted = release || (!event.external && (bot
         ? isBotMessageAdmitted(event, c) && ((!!event.sourceBotId && c.allowedBotIds.has(event.sourceBotId)) ||
           (!!event.sourceAppId && c.allowedAppIds.has(event.sourceAppId)) ||
@@ -257,9 +265,11 @@ export async function deliverReviewOrChief(event: Tagged, c: RelayConfig, fetchI
         review = await reviewInThread(c, ledger, channelId, threadTs, fetchImpl);
       }
       if (item && (!review || !trusted)) return deliver(c, ledger, item, fetchImpl);
+      const context = event.chiefContext?.blocked ? { blocked: true } : messageContext(event.chiefContext ?? {}, c);
+      // A blocked unfurl must not cancel a trusted PR or re-review with an independently safe body.
       const next = newItem(id, { entryType: release ? "release" : review ? "pr_review" : "mention",
         requesterId: event.senderUserId ?? (bot && (event.sourceBotId ?? event.sourceAppId) || "unknown"),
-        channelId, messageTs, threadTs, text, manualOnly: !trusted }, c);
+        channelId, messageTs, threadTs, text, manualOnly: !trusted, ...(trusted && review && context.blocked ? {} : context) }, c);
       if (item) {
         // Acknowledging an eyes card cannot cancel a separately authorized Router task.
         if (finished(item)) {
@@ -327,6 +337,8 @@ async function runPersonal(data: Record<string, unknown>, c: RelayConfig, fetchI
   const id = messageId(c, channel, stamp);
   let source: Source;
   if (kind === "dm" && direct(channel) && data.bot === c.chief!.botUserId && ts(thread) && typeof text === "string") {
+    const context = messageContext(data, c);
+    const blocked = data.blocked === true || context.blocked === true || hasSecret(text, c);
     if (thread !== stamp) {
       const root = await ledger.store.get(ledger.prefix + "dm:" + channel + ":" + thread)
         ?? await recoverParent(c, channel, thread, fetchImpl);
@@ -344,7 +356,12 @@ async function runPersonal(data: Record<string, unknown>, c: RelayConfig, fetchI
           if (item.replies?.includes(id)) return ignored();
           if (finished(item)) return;
           (item.replies ??= []).push(id);
-          if (data.blocked === true || hasSecret(text, c)) item.blocked = true;
+          if (blocked) item.blocked = true;
+          if (context.files) {
+            const incoming = context.files.map(file => ({ ...file, ownerDm: true }));
+            item.files = [...incoming, ...item.files ?? []].slice(0, 5);
+          }
+          if (context.attachments) item.attachments = [...context.attachments, ...item.attachments ?? []].slice(0, 5);
           applyAction(item, "revise", id, text.slice(0, 2000));
           await ledger.save(item);
         }
@@ -353,7 +370,7 @@ async function runPersonal(data: Record<string, unknown>, c: RelayConfig, fetchI
       if (response) return response;
     }
     source = { entryType: "dm", requesterId: c.ownerSlackUserId, channelId: channel, messageTs: stamp,
-      threadTs: thread, text, manualOnly: false, blocked: data.blocked === true };
+      threadTs: thread, text, manualOnly: false, ...context, blocked };
   } else if (kind === "redacted" && !channel.startsWith("D") && ts(thread) &&
       (channel.startsWith("C") || data.channelType === "group") && data.channelType !== "mpim" && data.channelType !== "im") {
     source = { entryType: "mention", channelId: channel, messageTs: stamp, threadTs: thread,
@@ -374,6 +391,7 @@ async function runPersonal(data: Record<string, unknown>, c: RelayConfig, fetchI
     source = { entryType: "eyes", requesterId: isUserId(user) ? user : "unknown",
       channelId: channel, messageTs: stamp, threadTs: ts(msg?.thread_ts) ? msg.thread_ts : stamp,
       text: msg ? String(msg.text) : "无法读取被关注的消息，请检查权限。",
+      ...messageContext(msg ?? {}, c),
       manualOnly: !msg || bot.isBot || reviewCandidate || !await internal(c, user, fetchImpl) };
   } else return ignored();
   return ledger.locked(id, async () => {

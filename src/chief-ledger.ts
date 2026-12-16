@@ -6,6 +6,18 @@ import { hasSecret } from "./secret-scan.js";
 
 export type Tier = "auto" | "semi" | "manual" | "fyi";
 export type Status = "open" | "running" | "awaiting_approval" | "awaiting_owner" | "done" | "dismissed";
+interface ChiefFile {
+  id: string;
+  name?: string;
+  mimetype?: string;
+  filetype?: string;
+  size?: number;
+  permalink?: string;
+  url_private?: string;
+  ownerDm?: boolean;
+}
+type Attachment = Partial<Record<"title" | "text" | "fallback" | "from_url" | "original_url" | "channel_id" | "ts", string>>;
+
 export interface Source {
   entryType: "pr_review" | "mention" | "eyes" | "dm" | "release";
   channelId: string;
@@ -13,11 +25,14 @@ export interface Source {
   threadTs: string;
   requesterId: string;
   text: string;
+  files?: ChiefFile[];
+  attachments?: Attachment[];
   manualOnly: boolean;
   blocked?: boolean;
 }
 export interface LedgerItem extends Source {
   id: string;
+  attachmentBlocked?: boolean;
   permalink: string;
   prUrls?: string[];
   tier: Tier;
@@ -43,6 +58,73 @@ export interface LedgerItem extends Source {
 }
 export const idPattern = /^[a-f0-9]{64}$/u;
 export const tsPattern = /^\d+\.\d{1,6}$/u;
+
+function metadataUrl(value: unknown, slackOnly = false): string | undefined {
+  if (typeof value !== "string" || !URL.canParse(value)) return;
+  const url = new URL(value);
+  const slack = /(?:^|\.)slack\.com$/u.test(url.hostname);
+  if (url.protocol !== "https:" || url.username || url.password || url.port || (slackOnly && !slack)) return;
+  // Slack needs the root timestamp to locate a reply. Drop every other query and fragment.
+  let link = url.origin + url.pathname;
+  const channel = slack && /^\/archives\/([CG][A-Z0-9]+)\/p\d+\/?$/u.exec(url.pathname)?.[1];
+  const thread = url.searchParams.get("thread_ts");
+  if (channel && thread && tsPattern.test(thread)) {
+    link += "?thread_ts=" + thread;
+    if (url.searchParams.get("cid") === channel) link += "&cid=" + channel;
+  }
+  if (link.length <= 512) return link;
+}
+
+function clip(value: unknown, limit: number): string | undefined {
+  if (typeof value === "string" && value) return value.slice(0, limit).replace(/[\uD800-\uDBFF]$/u, "");
+}
+
+function compactAttachment(raw: Record<string, unknown>): Attachment {
+  const result: Attachment = {};
+  let remaining = 2000;
+  const fields = {
+    channel_id: typeof raw.channel_id === "string" && /^[CG][A-Z0-9]{1,31}$/u.test(raw.channel_id) ? raw.channel_id : undefined,
+    ts: typeof raw.ts === "string" && raw.ts.length <= 32 && tsPattern.test(raw.ts) ? raw.ts : undefined,
+    from_url: metadataUrl(raw.from_url), original_url: metadataUrl(raw.original_url),
+    title: clip(raw.title, 256), text: raw.text, fallback: raw.fallback,
+  };
+  for (const key of Object.keys(fields) as (keyof Attachment)[]) {
+    const value = clip(fields[key], remaining);
+    if (value) {
+      result[key] = value;
+      remaining -= value.length;
+    }
+  }
+  return result;
+}
+
+export function messageContext(raw: { files?: unknown; attachments?: unknown }, c: RelayConfig):
+  Pick<Source, "files" | "attachments" | "blocked"> {
+  const rows = (value: unknown): Record<string, unknown>[] => Array.isArray(value)
+    ? value.filter(v => v && typeof v === "object" && !Array.isArray(v)) : [];
+  const rawFiles = rows(raw.files), rawAttachments = rows(raw.attachments);
+  // Scan original strings before clipping, escaping or dropping excess rows.
+  // Unfurls often repeat a signed URL in their free text, outside the dedicated URL fields.
+  const signed = /[?&#](?:amp;)?(?:sig(?:nature)?|x-(?:amz|goog)-(?:signature|credential)|auth|access_token|token|key-pair-id)=/iu;
+  const unsafe = (row: Record<string, unknown>, keys: string[]) =>
+    keys.some(key => typeof row[key] === "string" && (hasSecret(row[key], c) ||
+      (!["permalink", "url_private", "from_url", "original_url"].includes(key) && signed.test(row[key]))));
+  if (rawFiles.some(f => unsafe(f, ["id", "name", "mimetype", "mime", "filetype", "permalink", "url_private"])) ||
+      rawAttachments.some(a => unsafe(a, ["title", "text", "fallback", "from_url", "original_url", "channel_id", "ts"])))
+    return { blocked: true };
+  const files: ChiefFile[] = [];
+  for (const f of rawFiles) {
+    if (typeof f.id !== "string" || !/^F[A-Z0-9]{1,63}$/u.test(f.id)) continue;
+    files.push({ id: f.id, name: clip(f.name, 256), mimetype: clip(f.mimetype ?? f.mime, 128), filetype: clip(f.filetype, 32),
+      size: typeof f.size === "number" && Number.isSafeInteger(f.size) && f.size >= 0 ? f.size : undefined,
+      permalink: metadataUrl(f.permalink, true), url_private: metadataUrl(f.url_private, true) });
+    if (files.length === 5) break;
+  }
+  const attachments = rawAttachments.slice(0, 5).map(compactAttachment).filter(a => Object.keys(a).length);
+  const context = { ...(files.length ? { files } : {}), ...(attachments.length ? { attachments } : {}) };
+  return hasSecret(JSON.stringify(context), c) ? { blocked: true } : context;
+}
+
 export const finished = (item: LedgerItem) => ["done", "dismissed"].includes(item.status);
 export function chiefTarget(c: RelayConfig): string {
   const chief = c.chief!;
@@ -57,6 +139,7 @@ export function blockSecret(item: LedgerItem): void {
   item.status = "awaiting_owner";
   item.tier = "manual";
   item.prUrls = [];
+  item.files = item.attachments = undefined;
   item.summary = "检测到疑似凭据，内容已拦截。请手动处理。";
   item.draftReply = item.details = undefined;
 }
@@ -124,7 +207,10 @@ export function newItem(id: string, source: Source, c?: RelayConfig): LedgerItem
     status: manualOnly ? "awaiting_owner" : "open",
     summary: initialSummary(source.text), createdAt: now, updatedAt: now,
   };
-  if (source.blocked || hasSecret(source.text, c) || cardSummary(item.summary, c) === undefined) {
+  const unsafeText = hasSecret(source.text, c) || cardSummary(item.summary, c) === undefined;
+  if (source.blocked || unsafeText) {
+    // Only an attachment-only eyes block may yield to a separately authenticated Router event.
+    if (entryType === "eyes" && source.blocked && !unsafeText) item.attachmentBlocked = true;
     item.text = "";
     blockSecret(item);
   } else {
