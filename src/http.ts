@@ -28,6 +28,8 @@ import {
 } from "./thread-router.js";
 import { assignee, threadScopeId } from "./multica-api.js";
 import { UpstashThreadStore } from "./thread-store.js";
+import { enqueue } from "./queue.js";
+import { canLogBot, acceptPersonal, tagPersonal, consumePersonal, deliverReviewOrChief, personalAdmitted } from "./chief.js";
 import { compactEvent } from "./task-presentation.js";
 
 export function json(value: unknown, status = 200): Response {
@@ -128,7 +130,7 @@ function admitted(event: SlackThreadEvent, config: RelayConfig): boolean {
       current.sourceBotId === event.releaseApproval.sourceBotId
     );
   }
-  if (event.senderType === "bot") return isBotMessageAdmitted(event, config);
+  if (event.senderType === "bot") return isBotMessageAdmitted(event, config) || canLogBot(event, config);
   const isDmBot =
     isDirectMessageChannel(event.channelId) &&
     (event.routeId === "bug" || event.routeId === "progress");
@@ -328,6 +330,10 @@ export async function acceptSlack(
   )
     return json({ action: "ignored" });
   const event = body.event as SlackMessageEvent;
+  if (source === "primary" && config.chief) {
+    const personal = await acceptPersonal(body, body.event, config, start, fetchImpl);
+    if (personal) return personal;
+  }
   const releaseApproval = source === "primary" ? findReleaseApproval(event, config) : undefined;
   if (releaseApproval) {
     let payload: SlackThreadEvent;
@@ -338,7 +344,7 @@ export async function acceptSlack(
     }
     if (!admitted(payload, config))
       return json({ action: "ignored", reason: "not_allowed" });
-    return publish(payload, config, start, fetchImpl);
+    return publish(payload, config, start, fetchImpl, body);
   }
   const isDm = typeof event.channel === "string" && isDirectMessageChannel(event.channel);
   const isAuthorizedProgressDm =
@@ -416,7 +422,7 @@ export async function acceptSlack(
   payload = compactEvent(payload);
   if (!admitted(payload, config))
     return json({ action: "ignored", reason: isBot ? "bot_not_allowed" : "not_allowed" });
-  if (isBot) return publish(payload, config, start, fetchImpl);
+  if (isBot) return publish(payload, config, start, fetchImpl, body);
   if (payload.routeId !== "bug" && isOwnerGroupWithoutSelfMention(
     payload.text,
     payload.senderUserId,
@@ -437,7 +443,7 @@ export async function acceptSlack(
     !canCancelTask(payload.senderUserId, config.targetUserIds)
   )
     return json({ action: "ignored", reason: "cancel_not_allowed" });
-  return publish(payload, config, start, fetchImpl);
+  return publish(payload, config, start, fetchImpl, body);
 }
 
 async function publish(
@@ -445,47 +451,12 @@ async function publish(
   config: RelayConfig,
   start: number,
   fetchImpl: typeof fetch,
+  body: Record<string, unknown>,
 ): Promise<Response> {
-  try {
-    const response = await fetchImpl(
-      config.queueUrl + "/v2/publish/" + config.consumerUrl,
-      {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${config.queueToken}`,
-          "content-type": "application/json",
-          "Upstash-Deduplication-Id": digest(
-            config.consumerUrl + ":" + (payload.routeId === "progress" ? "progress:" : "") + messageKey(payload),
-          ),
-          "Upstash-Retries": "3",
-          "Upstash-Timeout": "50s",
-          "Upstash-Flow-Control-Key": digest(
-            config.consumerUrl + ":" + (payload.routeId === "bug" ? "bug:" : payload.routeId === "progress" ? "progress:" : "") + threadKey(payload),
-          ),
-          "Upstash-Flow-Control-Value": "parallelism=1",
-        },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(2000),
-      },
-    );
-    if (!response.ok) throw new Error("queue_publish_failed");
-    const queued: unknown = await response.json();
-    if (!record(queued) || typeof queued.messageId !== "string")
-      throw new Error("invalid_queue_response");
-    console.info("relay_admission", {
-      eventId: digest(messageKey(payload)),
-      queueMessageId: queued.messageId,
-      durationMs: Date.now() - start,
-    });
-    return json({ action: "accepted", queueMessageId: queued.messageId });
-  } catch (error) {
-    console.warn("relay_admission", {
-      eventId: digest(messageKey(payload)),
-      reason: reason(error),
-      durationMs: Date.now() - start,
-    });
-    return json({ error: "queue_unavailable", retryable: true }, 503);
-  }
+  const scope = payload.routeId === "progress" ? "progress:" : payload.routeId === "bug" ? "bug:" : "";
+  const data = config.chief && payload.routeId === "review" ? tagPersonal(payload, body, config) : payload;
+  return enqueue(data, (payload.routeId === "progress" ? scope : "") + messageKey(payload),
+    scope + threadKey(payload), config, start, fetchImpl, messageKey(payload));
 }
 export async function consumeQueue(
   request: Request,
@@ -522,7 +493,10 @@ export async function consumeQueue(
   }
   let event: SlackThreadEvent;
   try {
-    event = parsedEvent(JSON.parse(raw));
+    const data: unknown = JSON.parse(raw);
+    if (record(data) && data.routeId === "chief") return consumePersonal(data, config, fetchImpl);
+    event = parsedEvent(data);
+    if (!personalAdmitted(event, config)) return json({ action: "ignored", reason: "route_changed" });
   } catch {
     return consumerFailure("invalid_event");
   }
@@ -575,7 +549,7 @@ export async function consumeQueue(
     });
   };
   try {
-    const result = await routeSlackThreadEvent(
+    const dispatch = () => routeSlackThreadEvent(
       event,
       {
         ...config,
@@ -595,6 +569,8 @@ export async function consumeQueue(
       },
       boundedFetch,
     );
+    const result = config.chief && (!event.routeId || event.routeId === "review")
+      ? await deliverReviewOrChief(event, config, boundedFetch, dispatch) : await dispatch();
     console.info("relay_dispatch", {
       ...result,
       eventId: digest(messageKey(event)),

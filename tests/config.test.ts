@@ -22,6 +22,27 @@ const env = {
   RELAY_CONSUMER_URL: "https://relay.test/api/queue/consume",
 };
 
+describe("Chief configuration", () => {
+  const enabled = {
+    ...env, CHIEF_LEDGER_ENABLED: "true", MULTICA_CHIEF_WORKSPACE_ID: "ws",
+    MULTICA_CHIEF_PROJECT_ID: "private", MULTICA_CHIEF_AGENT_ID: "chief",
+    SLACK_BUG_BOT_USER_ID: "UBUG", SLACK_BOT_TOKEN: "bot", MULTICA_BUG_WORKSPACE_ID: "ws",
+    MULTICA_BUG_PROJECT_ID: "bug-project", MULTICA_BUG_AGENT_ID: "bug",
+    CHIEF_CALLBACK_TOKEN: "a".repeat(40), CHIEF_REVIEW_CALLBACK_TOKEN: "b".repeat(40),
+  };
+  it("ignores stale settings while off and isolates the new agent", () => {
+    expect(loadRelayConfig(env).chief).toBeUndefined();
+    expect(loadRelayConfig({ ...enabled, CHIEF_LEDGER_ENABLED: "false", MULTICA_CHIEF_AGENT_ID: "bug" }).chief).toBeUndefined();
+    expect(loadRelayConfig(enabled).chief?.multicaAssigneeId).toBe("chief");
+  });
+  it.each([{ CHIEF_LEDGER_ENABLED: "yes" }, { MULTICA_CHIEF_AGENT_ID: "" },
+    { MULTICA_CHIEF_PROJECT_ID: "project" }, { MULTICA_CHIEF_AGENT_ID: "bug" },
+    { MULTICA_CHIEF_AGENT_ID: "agent" }, { CHIEF_CALLBACK_TOKEN: "b".repeat(40) },
+    { CHIEF_REVIEW_CALLBACK_TOKEN: "weak" }])("rejects unsafe config %j", (change) => {
+    expect(() => loadRelayConfig({ ...enabled, ...change })).toThrow();
+  });
+});
+
 describe("Relay owner configuration", () => {
   it("loads one explicit owner independently of mention targets", () => {
     expect(loadRelayConfig({ ...env, RELAY_OWNER_SLACK_USER_ID: " U2 " }).ownerSlackUserId).toBe("U2");

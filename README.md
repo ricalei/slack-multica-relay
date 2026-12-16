@@ -10,6 +10,8 @@ RIntern 的独立 Slack App 当前通过 Multica 原生 Slack 集成连接现有
 
 新智能体按自己的任务目标配置独立 instructions、Skills、结果接收位置与操作权限。即使输入是 Slack thread 链接，或复用同一 Relay、工作区、Runtime，也不默认采用 Router 的配置。维护时先按 [AGENTS.md](AGENTS.md) 确认当前目标。
 
+个人幕僚 Phase 1 默认关闭。启用前按[上线与回滚清单](docs/chief-phase1.md)核对 Rbot、两个独立回调身份和[主脑指令](CHIEF-AGENT-PROMPT.md)。
+
 ## 链路
 
 `Slack → 签名与准入校验 → QStash 持久化 → HTTP 200 → 消费函数 → Multica Issue → Agent/Runtime → Slack 回复`
