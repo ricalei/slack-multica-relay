@@ -1,0 +1,105 @@
+import { describe, expect, it, vi } from "vitest";
+import { auth, dm, fixture, mention } from "./chief-fixture.js";
+vi.mock("@upstash/qstash", () => ({ Receiver: class { verify = async () => true; } }));
+
+async function setup() {
+  const f = fixture({ SLACK_INTERN_SIGNING_SECRET: "intern", SLACK_INTERN_BOT_TOKEN: "intern-token" });
+  await f.admit(mention); await f.consume();
+  const item = f.items()[0];
+  const button = (action: string) => ({ type: "block_actions", trigger_id: "trigger", team: { id: "T1" },
+    user: { id: "U1" }, channel: { id: item.dmChannelId }, message: { ts: item.dmMessageTs },
+    actions: [{ action_id: "chief_item_" + action, value: item.id + ":1" }] });
+  return { ...f, item, button };
+}
+
+describe("Chief interactivity", () => {
+  it("preserves the RIntern handler and signing identity for its own prefix only", async () => {
+    const f = await setup();
+    const payload = { ...f.button("done"), actions: [{ action_id: "fintech_forward_pr_review:1", value: "{}" }] };
+    expect((await f.click(payload, "intern")).status).toBe(200);
+    expect((await f.click(payload, "sign")).status).toBe(401);
+    expect((await f.click(f.button("done"), "intern")).status).toBe(401);
+    expect(f.queue).toHaveLength(1);
+  });
+  it("silently ignores non-owner, wrong team, disallowed target and forged modal", async () => {
+    const f = await setup();
+    for (const override of [{ user: { id: "U2" } }, { team: { id: "T2" } }, { channel: { id: "C1" } }])
+      expect((await f.click({ ...f.button("revise"), ...override })).status).toBe(200);
+    await f.click({ type: "view_submission", user: { id: "U2" }, team: { id: "T1" },
+      view: { callback_id: "chief_item_revise", private_metadata: "invalid" } });
+    expect(f.queue).toHaveLength(1);
+    expect(f.slack.some(x => x.method === "views.open")).toBe(false);
+    await f.click({ ...f.button("done"), message: { ts: "4.0" } });
+    await f.consume();
+    expect(f.items()[0].status).toBe("running");
+  });
+  it.each([["done", "done"], ["dismiss", "dismissed"]])("makes %s terminal against old results and clicks", async (action, status) => {
+    const f = await setup();
+    await f.click(f.button(action)); await f.consume();
+    await f.click(f.button("handoff")); await f.consume();
+    await f.consume(f.queue[0]);
+    expect((await f.report({ id: f.item.id, issueId: "issue-0", revision: 1, summary: "old", tier: "semi" })).status).toBe(409);
+    expect(f.items()[0].status).toBe(status);
+    expect(f.posts).toHaveLength(1);
+    expect(f.issues).toHaveLength(1);
+    expect(await f.ledger.listOpen()).toEqual([]);
+    expect(JSON.stringify(f.slack.at(-1))).not.toContain("chief_item_");
+  });
+  it("submits a scoped modal and wakes the Chief once per revision", async () => {
+    const f = await setup();
+    await f.click(f.button("revise"));
+    const view = f.slack.at(-1).view;
+    expect(view.callback_id).toBe("chief_item_revise");
+    const submit = (value: string) => f.click({ type: "view_submission", user: { id: "U1" }, team: { id: "T1" },
+      view: { ...view, state: { values: { instruction: { note: { value } } } } } });
+    expect(await (await submit("Bearer " + "Q".repeat(28))).json()).toMatchObject({ response_action: "errors" });
+    expect(f.queue).toHaveLength(1);
+    expect((await submit("改短一些")).status).toBe(200);
+    await f.consume(); await f.consume();
+    expect(f.items()[0]).toMatchObject({ revision: 2, notes: ["改短一些"], status: "running", multicaIssueId: "issue-1" });
+    expect(f.issues).toHaveLength(2);
+    expect(f.issues[1].description).toContain("改短一些");
+    expect(f.posts).toHaveLength(1);
+  });
+  it("keeps manual restrictions across handoff and refreshes the card", async () => {
+    const f = fixture();
+    await f.admit(mention, { is_ext_shared_channel: true }); await f.consume();
+    const item = f.items()[0];
+    await f.click({ type: "block_actions", team: { id: "T1" }, user: { id: "U1" }, channel: { id: "D1" },
+      message: { ts: item.dmMessageTs }, actions: [{ action_id: "chief_item_handoff", value: item.id + ":1" }] });
+    await f.consume(); await f.consume();
+    expect(f.issues).toHaveLength(1);
+    await f.report({ id: item.id, revision: 2, issueId: "issue-0", tier: "fyi", summary: "done" });
+    expect(f.items()[0]).toMatchObject({ tier: "manual", status: "awaiting_owner" });
+    expect(f.posts).toHaveLength(1);
+  });
+  it("never treats the owner's own root as a lost bot post", async () => {
+    const f = fixture();
+    f.state.loseCard = true;
+    await f.admit(dm, auth); await f.consume();
+    await f.admit({ ...dm, thread_ts: dm.ts, ts: "501.001", text: "补充" }, auth);
+    await f.consume();
+    expect(f.items()[0].dmMessageTs).toBe(f.posts[0].ts);
+    expect(f.slack.some(s => s.method === "chat.update" && s.ts === dm.ts)).toBe(false);
+  });
+  it("recovers a lost root before an owner reply and deduplicates the reply across retries", async () => {
+    const f = fixture();
+    f.state.loseCard = true;
+    await f.admit(mention);
+    expect((await f.consume()).status).toBe(503);
+    await f.admit({ ...dm, thread_ts: f.posts[0].ts, ts: "501.001", text: "补充" }, auth);
+    await f.consume();
+    await f.consume(f.queue[0]); await f.consume();
+    expect(f.items()).toMatchObject([{ revision: 2, notes: ["补充"] }]);
+    expect(f.posts).toHaveLength(1);
+    expect(f.issues).toHaveLength(2);
+  });
+  it("threads an owner follow-up into the same ledger item", async () => {
+    const f = await setup();
+    await f.admit({ ...dm, ts: "101.001", thread_ts: f.item.dmMessageTs, text: "补充" }, auth);
+    await f.consume(); await f.consume();
+    expect(f.items()).toMatchObject([{ notes: ["补充"], revision: 2 }]);
+    expect(f.posts).toHaveLength(1);
+    expect(f.issues).toHaveLength(2);
+  });
+});

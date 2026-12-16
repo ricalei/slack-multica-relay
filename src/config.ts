@@ -1,5 +1,6 @@
 import type { ApiConfig } from "./multica-api.js";
 export interface RelayConfig extends ApiConfig {
+  chief?: ApiConfig & { callbackToken: string; reviewToken: string; botUserId: string; botToken: string };
   bugRoute?: ApiConfig & {
     botUserId: string;
     slackReactionToken: string;
@@ -110,11 +111,34 @@ export function loadRelayConfig(
       progressAllowedSenders = policyIds(env.SLACK_PROGRESS_ALLOWED_SENDER_IDS);
     }
   }
+  let chief: RelayConfig["chief"];
+  if (booleanFlag(env.CHIEF_LEDGER_ENABLED, false)) {
+    const agent = required(env, "MULTICA_CHIEF_AGENT_ID");
+    const project = required(env, "MULTICA_CHIEF_PROJECT_ID");
+    const workspace = required(env, "MULTICA_CHIEF_WORKSPACE_ID");
+    const callbackToken = required(env, "CHIEF_CALLBACK_TOKEN");
+    const reviewToken = required(env, "CHIEF_REVIEW_CALLBACK_TOKEN");
+    if (!bugEnabled || ownerSlackUserId === env.SLACK_BUG_BOT_USER_ID?.trim() ||
+        [workspace, project, agent].some(id => !/^[\w-]+$/u.test(id)) ||
+        [targetId, legacy, env.MULTICA_BUG_AGENT_ID?.trim(), env.MULTICA_PROGRESS_AGENT_ID?.trim()].includes(agent) ||
+        [env.MULTICA_PROJECT_ID, env.MULTICA_BUG_PROJECT_ID, env.MULTICA_PROGRESS_PROJECT_ID].some(id => id?.trim() === project) ||
+        [callbackToken, reviewToken].some(token => !/^\S{32,}$/u.test(token)) || callbackToken === reviewToken)
+      throw new Error("invalid_chief_config");
+    chief = {
+      callbackToken, reviewToken, botUserId: required(env, "SLACK_BUG_BOT_USER_ID"),
+      botToken: required(env, "SLACK_BOT_TOKEN"),
+      multicaApiBaseUrl: https(required(env, "MULTICA_API_BASE_URL")),
+      multicaApiToken: required(env, "MULTICA_API_TOKEN"),
+      multicaWorkspaceId: workspace, multicaProjectId: project,
+      multicaAssigneeType: "agent", multicaAssigneeId: agent,
+    };
+  }
   const progressReactionToken =
     [env.SLACK_PROGRESS_BOT_TOKEN, env.SLACK_INTERN_BOT_TOKEN]
       .map((s) => (s ?? "").trim())
       .find((s) => s.length > 0);
   return {
+    ...(chief ? { chief } : {}),
     ...(progressEnabled && progressChannels ? { progressRoute: {
       botUserId: required(env, "SLACK_PROGRESS_BOT_USER_ID"),
       signingSecret: required(env, "SLACK_PROGRESS_SIGNING_SECRET"),

@@ -1,0 +1,342 @@
+import type { RelayConfig } from "./config.js";
+import { ChiefLedger, applyAction, chiefTarget, finished, idPattern, newItem, tsPattern,
+  type LedgerItem, type OwnerAction, type Source } from "./chief-ledger.js";
+import { recoverParent, syncCard } from "./chief-dm.js";
+import { enqueue } from "./queue.js";
+import { isBotReportMessage, isBotMessageAdmitted, extractBotIdentity, hasGitHubPrUrl, isSupportedMessage, isUserId, findTargetMention } from "./mentions.js";
+import { digest, messageKey, type SlackThreadEvent, type ThreadRouteResult } from "./thread-router.js";
+import { ApiError, createIssue, findIssue } from "./multica-api.js";
+import { compareTimestamp } from "./cancellation.js";
+import { assertSafe, hasSecret } from "./secret-scan.js";
+
+const ignored = () => Response.json({ action: "ignored" });
+const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+const ts = (v: unknown): v is string => typeof v === "string" && tsPattern.test(v);
+const direct = (v: unknown): v is string => typeof v === "string" && /^D[A-Z0-9]+$/u.test(v);
+const messageId = (c: RelayConfig, channel: string, stamp: string) => digest([c.teamId, channel, stamp].join(":"));
+
+// A blocked sender never gets a card. An unknown bot may produce a manual card only.
+export function canLogBot(e: SlackThreadEvent, c: RelayConfig) {
+  if (!c.chief || e.routeId !== "review" || e.taskType === "release_approval" || e.senderType !== "bot" ||
+      e.teamId !== c.teamId || e.operation === "cancel" || !/^[CG]/u.test(e.channelId) ||
+      (!c.allowAllChannels && !c.allowedChannelIds.has(e.channelId)) || c.blockedChannelIds.has(e.channelId) ||
+      e.senderUserId === c.ownerSlackUserId || e.senderUserId === c.chief.botUserId ||
+      (e.senderUserId && (e.senderUserId === c.progressRoute?.botUserId || c.blockedSenderIds.has(e.senderUserId))) ||
+      (e.sourceBotId && (c.blockedBotIds.has(e.sourceBotId) || e.sourceBotId === c.releaseApprovalBotId)) ||
+      (e.sourceAppId && (c.blockedAppIds.has(e.sourceAppId) || e.sourceAppId === c.releaseApprovalAppId)) ||
+      isBotReportMessage(e.text)) return false;
+  return !!findTargetMention(e.text, c.targetUserIds, c.targetSubteamIds);
+}
+
+export function tagPersonal(event: SlackThreadEvent, body: Record<string, unknown>, c: RelayConfig) {
+  const raw = record(body.event) ? body.event : {};
+  if (hasSecret(event.text, c) || hasSecret(JSON.stringify(event.files ?? []), c)) {
+    return { routeId: "chief", target: chiefTarget(c), teamId: event.teamId, user: c.ownerSlackUserId,
+      kind: "redacted", channel: event.channelId, stamp: event.messageTs, thread: event.threadTs,
+      requester: event.senderUserId, channelType: raw.channel_type };
+  }
+  return { ...event, chiefTarget: chiefTarget(c), channelType: raw.channel_type,
+    external: body.is_ext_shared_channel === true ||
+      [raw.user_team, raw.source_team, raw.team].some(t => t !== undefined && t !== c.teamId) };
+}
+
+type Tagged = SlackThreadEvent & { chiefTarget?: string; channelType?: string; external?: boolean };
+export function personalAdmitted(event: Tagged, c: RelayConfig): boolean {
+  if (event.chiefTarget !== undefined && (!c.chief || event.routeId !== "review" ||
+      event.chiefTarget !== chiefTarget(c))) return false;
+  if (!c.chief || event.routeId === "progress" || event.routeId === "bug") return true;
+  return /^C[A-Z0-9]+$/u.test(event.channelId) && !["im", "mpim"].includes(event.channelType ?? "") ||
+    /^G[A-Z0-9]+$/u.test(event.channelId) && event.channelType === "group";
+}
+
+export async function acceptPersonal(body: Record<string, unknown>, e: Record<string, unknown>, c: RelayConfig,
+  start: number, fetchImpl: typeof fetch): Promise<Response | undefined> {
+  const owner = c.ownerSlackUserId, bot = c.chief!.botUserId;
+  const base = { routeId: "chief", target: chiefTarget(c), teamId: c.teamId, user: owner };
+  if (e.type === "reaction_added") {
+    if (e.user !== owner || body.team_id !== c.teamId || e.reaction !== "eyes" ||
+        !record(e.item) || e.item.type !== "message" || !ts(e.item.ts) || typeof e.item.channel !== "string" ||
+        !/^[CDG][A-Z0-9]+$/u.test(e.item.channel) || c.blockedChannelIds.has(e.item.channel)) return ignored();
+    const key = "eyes:" + messageId(c, e.item.channel, e.item.ts);
+    return enqueue({ ...base, kind: "eyes", channel: e.item.channel, stamp: e.item.ts }, key, key, c, start, fetchImpl);
+  }
+  if (direct(e.channel)) {
+    const authorized = Array.isArray(body.authorizations) && body.authorizations.some(a =>
+      record(a) && a.is_bot === true && a.user_id === bot && (!a.team_id || a.team_id === c.teamId));
+    if (!authorized || body.team_id !== c.teamId || (e.channel_type && e.channel_type !== "im")) return ignored();
+    // Other users' bot-authorized support DMs keep the existing Bug route and allowlist.
+    if (e.user !== owner) return;
+    if (e.type !== "message" || !isSupportedMessage(e) || !ts(e.ts) ||
+        (e.thread_ts !== undefined && !ts(e.thread_ts)) || c.blockedChannelIds.has(e.channel)) return ignored();
+    const key = "dm:" + messageId(c, e.channel, e.ts);
+    return enqueue({ ...base, kind: "dm", channel: e.channel, stamp: e.ts, thread: e.thread_ts ?? e.ts,
+      ...(hasSecret(String(e.text), c) ? { text: "", blocked: true } : { text: e.text }), bot }, key, "dm:" + e.channel, c, start, fetchImpl);
+  }
+  if (typeof e.text === "string" && findTargetMention(e.text, new Set([bot]), new Set())) return;
+  if (e.channel_type === "im" || e.channel_type === "mpim" ||
+      (typeof e.channel === "string" && e.channel.startsWith("G") && e.channel_type !== "group")) return ignored();
+}
+
+async function slackRead(token: string, method: string, params: Record<string, string>, fetchImpl: typeof fetch) {
+  const response = await fetchImpl("https://slack.com/api/" + method + "?" + new URLSearchParams(params), {
+    headers: { authorization: "Bearer " + token }, redirect: "error", signal: AbortSignal.timeout(3000),
+  });
+  if (!response.ok) throw new Error("slack_unavailable");
+  const body: unknown = await response.json();
+  if (!record(body) || body.ok !== true) return;
+  return body;
+}
+
+async function internal(c: RelayConfig, user: unknown, fetchImpl: typeof fetch) {
+  if (!isUserId(user)) return false;
+  if (user === c.ownerSlackUserId) return true;
+  const profile = (await slackRead(c.chief!.botToken, "users.info", { user }, fetchImpl))?.user;
+  return record(profile) && profile.id === user && profile.team_id === c.teamId && !profile.deleted &&
+    !profile.is_bot && !profile.is_stranger && !profile.is_restricted && !profile.is_ultra_restricted;
+}
+
+async function readMessage(c: RelayConfig, channel: string, stamp: string, fetchImpl: typeof fetch) {
+  const reply = await slackRead(c.slackReactionToken, "reactions.get", { channel, timestamp: stamp }, fetchImpl);
+  const message = reply?.message;
+  if (reply?.channel === channel && record(message) && message.ts === stamp && typeof message.text === "string")
+    return message;
+}
+
+async function reviewInThread(c: RelayConfig, ledger: ChiefLedger, channelId: string, threadTs: string,
+  fetchImpl: typeof fetch) {
+  const key = ledger.reviewKey({ teamId: c.teamId, channelId, threadTs });
+  const context = await ledger.store.get(key);
+  return context ? idPattern.test(context) :
+    hasGitHubPrUrl(String((await readMessage(c, channelId, threadTs, fetchImpl))?.text ?? ""));
+}
+
+// Every deliberate new instruction creates a distinct todo. A comment alone does not guarantee a run.
+export async function startChief(c: RelayConfig, ledger: ChiefLedger, item: LedgerItem, fetchImpl: typeof fetch) {
+  const target = c.chief!;
+  const marker = "<!-- chief:" + digest([ledger.prefix, item.id, item.revision].join(":")) + " -->";
+  const title = "Personal Chief " + item.id.slice(0, 16) + " #" + item.revision;
+  const { id, revision, entryType, requesterId, permalink, text, notes, summary, manualOnly } = item;
+  const description = marker + "\n" + JSON.stringify({ id, revision, entryType, requesterId, permalink,
+    text: text.slice(0, 8000), notes: notes.slice(-5), previousDraft: item.previousDraft, summary, manualOnly })
+    .replaceAll("<", "\\u003c").replaceAll(">", "\\u003e").replaceAll("@", "\\u0040");
+  assertSafe(description, c);
+  let issue = await findIssue(target, marker, fetchImpl);
+  if (!issue) {
+    if (item.creating) throw new Error("ambiguous_issue_create");
+    item.creating = true;
+    await ledger.save(item);
+    try {
+      issue = await createIssue(target, title, description, fetchImpl);
+    } catch (e) {
+      if (e instanceof ApiError && e.status >= 400 && e.status < 500) {
+        item.creating = false;
+        await ledger.save(item);
+      }
+      throw e;
+    }
+  }
+  item.creating = false;
+  item.multicaIssueId = issue.id;
+  item.status = "running";
+  await ledger.save(item);
+}
+
+type Dispatch = () => Promise<ThreadRouteResult>;
+async function deliver(c: RelayConfig, ledger: ChiefLedger, item: LedgerItem, fetchImpl: typeof fetch, dispatch?: Dispatch) {
+  let result: ThreadRouteResult = { action: "duplicate", issueId: item.multicaIssueId };
+  try {
+    if (item.status === "open" && item.executor === "review") {
+      if (!dispatch) throw new Error("invalid_event");
+      result = await dispatch();
+      item.multicaIssueId = result.issueId;
+      item.status = !result.issueId || result.action === "ignored" ? "awaiting_owner" : "running";
+      await ledger.save(item);
+    } else if (item.status === "open") {
+      await startChief(c, ledger, item, fetchImpl);
+      result = { action: "created", issueId: item.multicaIssueId };
+    }
+  } catch (error) {
+    // Surface the open item even when the downstream write is ambiguous.
+    await syncCard(c, ledger, item, fetchImpl);
+    throw error;
+  }
+  await syncCard(c, ledger, item, fetchImpl);
+  return result;
+}
+
+export async function deliverReviewOrChief(event: Tagged, c: RelayConfig, fetchImpl: typeof fetch, dispatch: Dispatch) {
+  const ledger = ChiefLedger.connect(c, fetchImpl);
+  const id = digest(messageKey(event));
+  const reviewKey = ledger.reviewKey(event);
+  if (event.operation === "cancel") {
+    const result = await dispatch();
+    if (result.action !== "cancelled" || !result.issueId) return result;
+    const active = await ledger.store.get(reviewKey);
+    if (active && idPattern.test(active)) await ledger.locked(active, async () => {
+      const item = await ledger.get(active);
+      if (!item || item.executor !== "review" || item.multicaIssueId !== result.issueId ||
+          compareTimestamp(item.messageTs, event.messageTs) >= 0) return;
+      if (item.operationId !== id) {
+        if (item.status !== "running") return;
+        applyAction(item, "dismiss", id);
+        await ledger.save(item);
+      }
+      await syncCard(c, ledger, item, fetchImpl);
+    });
+    return result;
+  }
+  return ledger.locked(id, async () => {
+    let item = await ledger.get(id);
+    const release = event.taskType === "release_approval";
+    const bot = !release && event.senderType === "bot";
+    const { channelId, messageTs, threadTs, text } = event;
+    if (!item || (item.entryType === "eyes" && !item.blocked)) {
+      const trusted = release || (!event.external && (bot
+        ? isBotMessageAdmitted(event, c) && ((!!event.sourceBotId && c.allowedBotIds.has(event.sourceBotId)) ||
+          (!!event.sourceAppId && c.allowedAppIds.has(event.sourceAppId)) ||
+          (!!event.senderUserId && c.allowUserProxyBots && c.userProxyAllowedSenderIds.has(event.senderUserId)))
+        : await internal(c, event.senderUserId, fetchImpl)));
+      let review = release || hasGitHubPrUrl(text);
+      if (!review && threadTs !== messageTs && trusted) {
+        review = await reviewInThread(c, ledger, channelId, threadTs, fetchImpl);
+      }
+      if (item && (!review || !trusted)) return deliver(c, ledger, item, fetchImpl);
+      const next = newItem(id, { entryType: release ? "release" : review ? "pr_review" : "mention",
+        requesterId: event.senderUserId ?? (bot && (event.sourceBotId ?? event.sourceAppId) || "unknown"),
+        channelId, messageTs, threadTs, text, manualOnly: !trusted }, c);
+      if (item) {
+        // Acknowledging an eyes card cannot cancel a separately authorized Router task.
+        if (finished(item)) {
+          const result = await dispatch();
+          if (result.issueId) await ledger.setReviewContext(reviewKey, id);
+          item.entryType = next.entryType;
+          item.multicaIssueId = result.issueId;
+          await ledger.save(item);
+          await syncCard(c, ledger, item, fetchImpl);
+          return result;
+        }
+        next.dmMessageTs = item.dmMessageTs;
+        next.dmChannelId = item.dmChannelId;
+        next.posting = item.posting;
+        next.revision = item.revision + 1;
+      }
+      item = next;
+      await ledger.save(item);
+    }
+    if (item.executor === "review" && item.status === "open") await ledger.setReviewContext(reviewKey, id);
+    return deliver(c, ledger, item, fetchImpl, dispatch);
+  });
+}
+
+export interface ActionJob {
+  kind: "action";
+  action: OwnerAction;
+  id: string;
+  revision: number;
+  channel: string;
+  stamp: string;
+  note?: string;
+}
+
+export function validAction(data: Record<string, unknown>): data is Record<string, unknown> & ActionJob {
+  return data.kind === "action" && typeof data.id === "string" && idPattern.test(data.id) &&
+    Number.isSafeInteger(data.revision) && Number(data.revision) > 0 &&
+    direct(data.channel) && ts(data.stamp) && typeof data.action === "string" &&
+    ["done", "dismiss", "revise", "handoff"].includes(data.action) &&
+    (data.action === "revise" ? typeof data.note === "string" && !!data.note.trim() && data.note.length <= 2000
+      : data.note === undefined);
+}
+
+async function handleAction(c: RelayConfig, ledger: ChiefLedger, data: ActionJob,
+  operationId: string, fetchImpl: typeof fetch) {
+  return ledger.locked(data.id, async () => {
+    const item = await ledger.get(data.id);
+    if (!item || c.blockedSenderIds.has(item.requesterId) || item.dmChannelId !== data.channel || item.dmMessageTs !== data.stamp) return ignored();
+    if (item.operationId !== operationId) {
+      if (item.revision !== data.revision || finished(item)) return ignored();
+      if (data.note && hasSecret(data.note, c)) item.blocked = true;
+      applyAction(item, data.action, operationId, data.note);
+      await ledger.save(item);
+    }
+    return Response.json(await deliver(c, ledger, item, fetchImpl));
+  });
+}
+
+async function runPersonal(data: Record<string, unknown>, c: RelayConfig, fetchImpl: typeof fetch) {
+  const ledger = ChiefLedger.connect(c, fetchImpl);
+  if (validAction(data)) return handleAction(c, ledger, data, digest(JSON.stringify(data)), fetchImpl);
+  const { kind, stamp, channel, thread, text } = data;
+  if (!ts(stamp) || typeof channel !== "string" || !/^[CDG][A-Z0-9]+$/u.test(channel) ||
+      c.blockedChannelIds.has(channel)) return ignored();
+  const id = messageId(c, channel, stamp);
+  let source: Source;
+  if (kind === "dm" && direct(channel) && data.bot === c.chief!.botUserId && ts(thread) && typeof text === "string") {
+    if (thread !== stamp) {
+      const root = await ledger.store.get(ledger.prefix + "dm:" + channel + ":" + thread)
+        ?? await recoverParent(c, channel, thread, fetchImpl);
+      const parent = root ?? messageId(c, channel, thread);
+      const response = await ledger.locked(parent, async () => {
+        const item = await ledger.get(parent);
+        if (root && item && item.dmChannelId === channel && !item.dmMessageTs && item.posting === "chief_" + parent) {
+          item.dmMessageTs = thread;
+          item.posting = undefined;
+          await ledger.save(item);
+        }
+        if (!item || !((item.dmChannelId === channel && item.dmMessageTs === thread) ||
+            (item.entryType === "dm" && item.channelId === channel && item.messageTs === thread))) return;
+        if (item.operationId !== id) {
+          if (item.replies?.includes(id)) return ignored();
+          if (finished(item)) return;
+          (item.replies ??= []).push(id);
+          if (data.blocked === true || hasSecret(text, c)) item.blocked = true;
+          applyAction(item, "revise", id, text.slice(0, 2000));
+          await ledger.save(item);
+        }
+        return Response.json(await deliver(c, ledger, item, fetchImpl));
+      });
+      if (response) return response;
+    }
+    source = { entryType: "dm", requesterId: c.ownerSlackUserId, channelId: channel, messageTs: stamp,
+      threadTs: thread, text, manualOnly: false, blocked: data.blocked === true };
+  } else if (kind === "redacted" && !channel.startsWith("D") && ts(thread) &&
+      (channel.startsWith("C") || data.channelType === "group") && data.channelType !== "mpim" && data.channelType !== "im") {
+    source = { entryType: "mention", channelId: channel, messageTs: stamp, threadTs: thread,
+      requesterId: isUserId(data.requester) ? data.requester : "unknown", manualOnly: true, text: "", blocked: true };
+  } else if (kind === "eyes") {
+    const existing = await ledger.get(id);
+    if (existing && existing.entryType !== "eyes") return ignored();
+    const msg = await readMessage(c, channel, stamp, fetchImpl);
+    const user = msg?.user;
+    const bot = extractBotIdentity(msg ?? {});
+    if ((isUserId(user) && c.blockedSenderIds.has(user)) ||
+        (bot.botId && c.blockedBotIds.has(bot.botId)) || (bot.appId && c.blockedAppIds.has(bot.appId))) return ignored();
+    // Never create a competing Chief issue while awaiting an independently signed PR mention.
+    const reviewCandidate = !!msg && !direct(channel) &&
+      !!findTargetMention(String(msg.text), c.targetUserIds, c.targetSubteamIds) &&
+      (hasGitHubPrUrl(String(msg.text)) || (ts(msg.thread_ts) && msg.thread_ts !== stamp &&
+        await reviewInThread(c, ledger, channel, msg.thread_ts, fetchImpl)));
+    source = { entryType: "eyes", requesterId: isUserId(user) ? user : "unknown",
+      channelId: channel, messageTs: stamp, threadTs: ts(msg?.thread_ts) ? msg.thread_ts : stamp,
+      text: msg ? String(msg.text) : "无法读取被关注的消息，请检查权限。",
+      manualOnly: !msg || bot.isBot || reviewCandidate || !await internal(c, user, fetchImpl) };
+  } else return ignored();
+  return ledger.locked(id, async () => {
+    const item = await ledger.get(id) ?? newItem(id, source, c);
+    if (item.entryType !== source.entryType) return ignored();
+    await ledger.save(item);
+    return Response.json(await deliver(c, ledger, item, fetchImpl));
+  });
+}
+
+export async function consumePersonal(data: Record<string, unknown>, c: RelayConfig, fetchImpl: typeof fetch) {
+  if (!c.chief || data.user !== c.ownerSlackUserId || data.teamId !== c.teamId ||
+      data.target !== chiefTarget(c) || c.blockedSenderIds.has(c.ownerSlackUserId)) return ignored();
+  try {
+    const deadline = AbortSignal.timeout(45000);
+    return await runPersonal(data, c, (input, init = {}) => fetchImpl(input, { ...init,
+      signal: init.signal ? AbortSignal.any([init.signal, deadline]) : deadline }));
+  } catch {
+    console.warn("chief_delivery_failed");
+    return Response.json({ error: "chief_delivery_failed" }, { status: 503 });
+  }
+}
