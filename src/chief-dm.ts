@@ -104,17 +104,23 @@ async function postOnce(c: RelayConfig, ledger: ChiefLedger, item: LedgerItem, k
   }
 }
 
-export async function syncCard(c: RelayConfig, ledger: ChiefLedger, item: LedgerItem, fetchImpl: typeof fetch) {
-  await ledger.index(item);
+export async function openOwnerDm(c: RelayConfig, fetchImpl: typeof fetch) {
   const identity = await slack(c, "auth.test", {}, fetchImpl);
   if (identity.team_id !== c.teamId || identity.user_id !== c.chief!.botUserId || !identity.bot_id)
     throw new Error("invalid_bot_identity");
   const opened = await slack(c, "conversations.open", { users: c.ownerSlackUserId, return_im: true }, fetchImpl);
   const dm = typeof opened.channel === "object" ? opened.channel : undefined;
-  if (!dm?.id || !/^D[A-Z0-9]+$/u.test(dm.id) || dm.user !== c.ownerSlackUserId ||
-      (item.dmChannelId && dm.id !== item.dmChannelId)) throw new Error("invalid_owner_dm");
-  item.dmChannelId = dm.id;
-  const body = { channel: dm.id, ...card(item), unfurl_links: false, unfurl_media: false };
+  if (typeof dm?.id !== "string" || !/^D[A-Z0-9]+$/u.test(dm.id) || dm.user !== c.ownerSlackUserId)
+    throw new Error("invalid_owner_dm");
+  return dm.id;
+}
+
+export async function syncCard(c: RelayConfig, ledger: ChiefLedger, item: LedgerItem, fetchImpl: typeof fetch) {
+  await ledger.index(item);
+  const channel = await openOwnerDm(c, fetchImpl);
+  if (item.dmChannelId && channel !== item.dmChannelId) throw new Error("invalid_owner_dm");
+  item.dmChannelId = channel;
+  const body = { channel, ...card(item), unfurl_links: false, unfurl_media: false };
   if (!item.dmMessageTs) {
     const recovering = !!item.posting;
     item.dmMessageTs = await postOnce(c, ledger, item, "chief_" + item.id, body, fetchImpl);
@@ -131,7 +137,7 @@ export async function syncCard(c: RelayConfig, ledger: ChiefLedger, item: Ledger
     if (item.postedDetail === key) return;
     assertSafe(text, c);
     await postOnce(c, ledger, item, key, {
-      channel: dm.id, thread_ts: item.dmMessageTs, text: "助理详情", unfurl_links: false, unfurl_media: false,
+      channel, thread_ts: item.dmMessageTs, text: "助理详情", unfurl_links: false, unfurl_media: false,
       blocks: text.match(/[\s\S]{1,2800}/gu)!.map((part, i) => ({
         type: "section", block_id: i ? key + "_" + i : key, text: plain(part),
       })),

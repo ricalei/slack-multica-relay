@@ -1,7 +1,8 @@
+import { createHmac } from "node:crypto";
 import type { RelayConfig } from "./config.js";
 import { ChiefLedger, applyAction, chiefTarget, finished, idPattern, newItem, tsPattern,
   type LedgerItem, type OwnerAction, type Source } from "./chief-ledger.js";
-import { recoverParent, syncCard } from "./chief-dm.js";
+import { openOwnerDm, recoverParent, syncCard } from "./chief-dm.js";
 import { enqueue } from "./queue.js";
 import { isBotReportMessage, isBotMessageAdmitted, extractBotIdentity, hasGitHubPrUrl, isSupportedMessage, isUserId, findTargetMention } from "./mentions.js";
 import { digest, messageKey, type SlackThreadEvent, type ThreadRouteResult } from "./thread-router.js";
@@ -49,6 +50,46 @@ export function personalAdmitted(event: Tagged, c: RelayConfig): boolean {
     /^G[A-Z0-9]+$/u.test(event.channelId) && event.channelType === "group";
 }
 
+function skipDm(reason: string) {
+  console.info("chief_skip", { kind: "dm", reason });
+  return ignored();
+}
+
+function beforeDeadline(fetchImpl: typeof fetch, deadline: number): typeof fetch {
+  return (url, init = {}) => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new DOMException("deadline", "TimeoutError");
+    const signal = AbortSignal.timeout(remaining);
+    return fetchImpl(url, { ...init, signal: init.signal ? AbortSignal.any([init.signal, signal]) : signal });
+  };
+}
+
+async function resolveOwnerDm(c: RelayConfig, fetchImpl: typeof fetch) {
+  const key = "chief:dm:owner:" + digest([c.teamId, c.chief!.botUserId, c.ownerSlackUserId].join(":"));
+  // Bind the cached room to this installation. A substituted D ID must not authorize a private conversation.
+  const signed = (id: string) => id + ":" + createHmac("sha256", c.signingSecret).update(key + ":" + id).digest("hex");
+  // Unlike ordinary thread state, only an explicit Redis null is a miss and SET must acknowledge the write.
+  async function command(args: string[]) {
+    const response = await fetchImpl(c.kvRestApiUrl, {
+      method: "POST", redirect: "error", body: JSON.stringify(args),
+      headers: { authorization: "Bearer " + c.kvRestApiToken, "content-type": "application/json" },
+    });
+    if (!response.ok) throw new Error("dm_cache_unavailable");
+    const body: unknown = await response.json();
+    if (!record(body) || body.error !== undefined) throw new Error("dm_cache_unavailable");
+    return body.result;
+  }
+  const cached = await command(["GET", key]);
+  if (cached !== null) {
+    const id = typeof cached === "string" && cached.split(":")[0];
+    if (!direct(id) || cached !== signed(id)) throw new Error("invalid_dm_cache");
+    return id;
+  }
+  const id = await openOwnerDm(c, fetchImpl);
+  if (await command(["SET", key, signed(id), "EX", "86400"]) !== "OK") throw new Error("dm_cache_unavailable");
+  return id;
+}
+
 export async function acceptPersonal(body: Record<string, unknown>, e: Record<string, unknown>, c: RelayConfig,
   start: number, fetchImpl: typeof fetch): Promise<Response | undefined> {
   const owner = c.ownerSlackUserId, bot = c.chief!.botUserId;
@@ -61,17 +102,32 @@ export async function acceptPersonal(body: Record<string, unknown>, e: Record<st
     return enqueue({ ...base, kind: "eyes", channel: e.item.channel, stamp: e.item.ts }, key, key, c, start, fetchImpl);
   }
   if (direct(e.channel)) {
-    const authorized = Array.isArray(body.authorizations) && body.authorizations.some(a =>
+    const auths = Array.isArray(body.authorizations) ? body.authorizations : [];
+    const authorized = auths.some(a =>
       record(a) && a.is_bot === true && a.user_id === bot && (!a.team_id || a.team_id === c.teamId));
-    if (!authorized || body.team_id !== c.teamId || (e.channel_type && e.channel_type !== "im")) return ignored();
+    if (body.team_id !== c.teamId || (e.channel_type && e.channel_type !== "im")) return skipDm("invalid_context");
     // Other users' bot-authorized support DMs keep the existing Bug route and allowlist.
-    if (e.user !== owner) return;
+    if (e.user !== owner) return authorized ? undefined : skipDm("missing_bot_auth");
     if (e.type !== "message" || !isSupportedMessage(e) || !ts(e.ts) ||
-        (e.thread_ts !== undefined && !ts(e.thread_ts)) || c.blockedChannelIds.has(e.channel)) return ignored();
+        (e.thread_ts !== undefined && !ts(e.thread_ts)) || c.blockedChannelIds.has(e.channel)) return skipDm("invalid_message");
+    let publish = fetchImpl;
+    if (!authorized) {
+      // Slack can expose only the User installation when both installations subscribe to message.im.
+      if (!auths.some(a => record(a) && a.is_bot === false && a.user_id === owner &&
+          (a.team_id === undefined || a.team_id === c.teamId))) return skipDm("missing_owner_auth");
+      try {
+        const room = await resolveOwnerDm(c, beforeDeadline(fetchImpl, start + 1500));
+        if (e.channel !== room) return skipDm("room_mismatch");
+      } catch (error) {
+        return skipDm(error instanceof Error && error.name === "TimeoutError" ? "lookup_timeout" : "lookup_failed");
+      }
+      publish = beforeDeadline(fetchImpl, start + 2600);
+    }
     const key = "dm:" + messageId(c, e.channel, e.ts);
     return enqueue({ ...base, kind: "dm", channel: e.channel, stamp: e.ts, thread: e.thread_ts ?? e.ts,
-      ...(hasSecret(String(e.text), c) ? { text: "", blocked: true } : { text: e.text }), bot }, key, "dm:" + e.channel, c, start, fetchImpl);
+      ...(hasSecret(String(e.text), c) ? { text: "", blocked: true } : { text: e.text }), bot }, key, "dm:" + e.channel, c, start, publish);
   }
+  if (typeof e.channel === "string" && e.channel.startsWith("D")) return skipDm("invalid_channel");
   if (typeof e.text === "string" && findTargetMention(e.text, new Set([bot]), new Set())) return;
   if (e.channel_type === "im" || e.channel_type === "mpim" ||
       (typeof e.channel === "string" && e.channel.startsWith("G") && e.channel_type !== "group")) return ignored();

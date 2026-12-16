@@ -1,11 +1,19 @@
 import { describe, expect, it, vi } from "vitest";
+import { acceptPersonal } from "../src/chief.js";
+import { loadRelayConfig } from "../src/config.js";
+import { digest } from "../src/thread-router.js";
 import { auth, dm, env, eyes, fixture, mention, pr } from "./chief-fixture.js";
 vi.mock("@upstash/qstash", () => ({ Receiver: class { verify = async () => true; } }));
+
+const userAuth = { authorizations: [{ is_bot: false, user_id: "U1", team_id: "T1" }] };
+const ownerKey = "chief:dm:owner:" + digest("T1:UBUG:U1");
+const admitOwner = (fetcher: typeof fetch, start = Date.now()) =>
+  acceptPersonal({ team_id: "T1", ...userAuth }, dm, loadRelayConfig(env), start, fetcher);
 
 describe("signed personal ingress", () => {
   it.each([
     [{ ...eyes, user: "U2" }, {}], [{ ...eyes, reaction: "heart" }, {}], [eyes, { team_id: "T2" }],
-    [{ ...eyes, item: { type: "file" } }, {}], [dm, {}], [dm, { authorizations: [{ is_bot: false, user_id: "U1" }] }],
+    [{ ...eyes, item: { type: "file" } }, {}], [dm, {}], [dm, { authorizations: [{ is_bot: false, user_id: "U2" }] }],
     [{ ...dm, bot_id: "B1" }, auth], [{ ...dm, subtype: "message_changed" }, auth],
     [{ ...dm, user: "UBUG" }, auth], [{ ...dm, user: "U3" }, auth],
     [{ ...mention, channel: "D2", channel_type: "im" }, {}],
@@ -17,6 +25,117 @@ describe("signed personal ingress", () => {
     expect(f.queue).toHaveLength(0);
     expect(f.kv.size).toBe(0);
   });
+  it("resolves only the Owner's Rbot DM on user authorization and reuses the cached room", async () => {
+    const f = fixture();
+    for (const ts of ["100.001", "101.001"]) {
+      expect(await (await f.admit({ ...dm, ts }, userAuth)).json()).toMatchObject({ action: "accepted" });
+    }
+    expect(f.queue).toMatchObject(["100.001", "101.001"].map(stamp =>
+      ({ routeId: "chief", kind: "dm", channel: "D1", user: "U1", bot: "UBUG", stamp })));
+    expect([...f.kv.keys()]).toEqual([ownerKey]);
+    expect(f.slack.filter(x => x.method === "conversations.open")).toEqual([
+      { method: "conversations.open", users: "U1", return_im: true },
+    ]);
+    expect(f.slack.filter(x => x.method === "auth.test")).toHaveLength(1);
+  });
+  it("never sends an Owner's other private conversation to Chief or Bug, even with a mention", async () => {
+    const f = fixture();
+    for (const channel of ["DOTHER", "DOTHER", "D_OTHER"]) {
+      expect(await (await f.admit({ ...dm, channel, text: "<@UBUG> <@U1>" }, userAuth)).json())
+        .toMatchObject({ action: "ignored" });
+    }
+    expect(f.queue).toEqual([]);
+    expect(f.slack.filter(x => x.method === "conversations.open")).toHaveLength(1);
+  });
+  it("requires bot authorization for allowlisted support senders and keeps both fast paths free of lookups", async () => {
+    const f = fixture();
+    const support = { ...dm, user: "U2", text: "<@UBUG> <@U1>" };
+    expect(await (await f.admit(support, userAuth)).json()).toEqual({ action: "ignored" });
+    await f.admit(support, auth);
+    await f.admit(dm, { authorizations: [...userAuth.authorizations, ...auth.authorizations] });
+    expect(f.queue.map(job => job.routeId)).toEqual(["bug", "chief"]);
+    expect(f.slack).toEqual([]);
+    expect(f.kv.size).toBe(0);
+  });
+  it("validates the sender, message, channel and team before any lookup", async () => {
+    const fetcher = vi.fn<typeof fetch>();
+    const body = { team_id: "T1", ...userAuth };
+    const c = loadRelayConfig({ ...env, SLACK_BLOCKED_CHANNEL_IDS: "DBLOCKED" });
+    for (const overrides of [{ user: "U2" }, { type: "app_mention" }, { channel_type: "mpim" },
+      { ts: "bad" }, { thread_ts: "bad" }, { subtype: "message_changed" }, { bot_id: "B1" }, { channel: "DBLOCKED" }]) {
+      const response = await acceptPersonal(body, { ...dm, ...overrides }, c, Date.now(), fetcher);
+      expect(await response?.json()).toEqual({ action: "ignored" });
+    }
+    for (const overrides of [{ team_id: "T2" }, { authorizations: [{ is_bot: false, user_id: "U1", team_id: "T2" }] },
+      { authorizations: [{ user_id: "U1" }] }, { authorizations: [{ is_bot: true, user_id: "U1" }] }]) {
+      expect(await (await acceptPersonal({ ...body, ...overrides }, dm, c, Date.now(), fetcher))?.json())
+        .toEqual({ action: "ignored" });
+    }
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+  it("uses a 24h TTL and rejects malformed or substituted cache values", async () => {
+    const f = fixture();
+    const fetcher = vi.fn(f.fetcher);
+    await admitOwner(fetcher);
+    const commands = fetcher.mock.calls.filter(([url]) => String(url).startsWith("https://kv.test"))
+      .map(([, init]) => JSON.parse(String(init?.body)));
+    expect(commands).toEqual([["GET", ownerKey], ["SET", ownerKey, f.kv.get(ownerKey), "EX", "86400"]]);
+    for (const invalid of ["C1", "D1", f.kv.get(ownerKey)!.replace("D1", "D2")]) {
+      f.kv.set(ownerKey, invalid);
+      expect(await (await f.admit({ ...dm, channel: invalid.startsWith("D2") ? "D2" : "D1" }, userAuth)).json())
+        .toEqual({ action: "ignored" });
+    }
+    expect(f.queue).toHaveLength(1);
+    expect(f.slack.filter(x => x.method === "conversations.open")).toHaveLength(1);
+  });
+  it("aborts a hanging conversations.open within the remaining lookup budget", async () => {
+    const f = fixture();
+    let aborted = false;
+    const response = await admitOwner(async (url, init) => {
+      if (!String(url).endsWith("/conversations.open")) return f.fetcher(url, init);
+      return new Promise<Response>((_, reject) => {
+        init!.signal!.addEventListener("abort", () => {
+          aborted = true;
+          reject(init!.signal!.reason);
+        }, { once: true });
+      });
+    }, Date.now() - 1300);
+    expect(aborted).toBe(true);
+    expect(await response?.json()).toEqual({ action: "ignored" });
+    expect(f.queue).toEqual([]);
+    expect(f.kv.size).toBe(0);
+  }, 1000);
+  it.each(["open rejected", "bad channel", "bad peer", "bad bot", "redis read", "redis write", "invalid read", "missing ack"])
+    ("fails closed on %s", async failure => {
+      const f = fixture();
+      if (failure === "bad peer") f.state.dmUser = "U2";
+      if (failure === "bad bot") f.state.bot = "UWRONG";
+      let failed = false;
+      const response = await admitOwner(async (url, init) => {
+        if (String(url).endsWith("/conversations.open") && ["open rejected", "bad channel"].includes(failure)) {
+          failed = true;
+          if (failure === "bad channel") return Response.json({ ok: true, channel: { id: "C1", user: "U1" } });
+          return Response.json({ ok: false });
+        }
+        if (String(url).startsWith("https://kv.test")) {
+          const read = JSON.parse(String(init?.body))[0] === "GET";
+          if (read ? failure === "invalid read" : failure === "missing ack") {
+            failed = true;
+            return Response.json({});
+          }
+          if (read ? failure === "redis read" : failure === "redis write") {
+            failed = true;
+            return Response.json({ error: "unavailable" });
+          }
+        }
+        return f.fetcher(url, init);
+      });
+      if (failure === "bad peer" || failure === "bad bot") expect(f.slack.length).toBeGreaterThan(0);
+      else expect(failed).toBe(true);
+      expect(await response?.json()).toEqual({ action: "ignored" });
+      expect(f.queue).toEqual([]);
+      expect(f.kv.size).toBe(0);
+    });
   it("rechecks signature, owner, team, route, disable switch and DM policy", async () => {
     const f = fixture();
     expect((await f.admit(dm, auth, "bad")).status).toBe(401);
