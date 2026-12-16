@@ -6,6 +6,8 @@
 
 本 fork 在上游通用事件链路上保留 Rica 的 PR Review 个性化。[AGENT-PROMPT.md](AGENT-PROMPT.md) 是现有 Review Agent 的指令源；[BUG-RESOLVER-PROMPT.md](BUG-RESOLVER-PROMPT.md) 是独立 Bug Resolver 的候选指令。上游 `multica-final-reply` 和可靠回复 adapter 保留为可选能力，不自动替换个人回复流程。接入状态和剩余工作见 [Bug Resolver 准备记录](docs/bug-resolver-readiness.md)。
 
+RIntern 的独立 Slack App 当前通过 Multica 原生 Slack 集成连接现有 FinTech 每日分诊 Agent；入站 @mention 按该 Agent 的只读问答规则处理，主动进度帖使用专用 Bot token。`/api/slack/progress` 是尚未部署的备选 Relay 路由，不应与原生入口同时启用；备选 Prompt 草案见 [RICA-INTERN-PROMPT.md](RICA-INTERN-PROMPT.md)，环境变量见 [.env.example](.env.example)，实际接入与验收状态见 [接入记录](docs/rica-intern-readiness.md)。
+
 新智能体按自己的任务目标配置独立 instructions、Skills、结果接收位置与操作权限。即使输入是 Slack thread 链接，或复用同一 Relay、工作区、Runtime，也不默认采用 Router 的配置。维护时先按 [AGENTS.md](AGENTS.md) 确认当前目标。
 
 ## 链路

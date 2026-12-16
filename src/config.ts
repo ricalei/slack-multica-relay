@@ -27,6 +27,14 @@ export interface RelayConfig extends ApiConfig {
   allowedSenderIds: Set<string>;
   allowAllSenders: boolean;
   blockedSenderIds: Set<string>;
+  allowUserProxyBots: boolean;
+  userProxyAllowedSenderIds: Set<string>;
+  allowedBotIds: Set<string>;
+  allowAllBots: boolean;
+  allowedAppIds: Set<string>;
+  allowAllApps: boolean;
+  blockedBotIds: Set<string>;
+  blockedAppIds: Set<string>;
   releaseApprovalChannelId?: string;
   releaseApprovalAppId?: string;
   releaseApprovalBotId?: string;
@@ -46,6 +54,15 @@ export function loadRelayConfig(
   const blockedChannelIds = ids(env.SLACK_BLOCKED_CHANNEL_IDS);
   const allowedSenders = policyIds(env.SLACK_ALLOWED_SENDER_IDS || "all");
   const blockedSenderIds = ids(env.SLACK_BLOCKED_SENDER_IDS);
+  const allowUserProxyBots = booleanFlag(env.SLACK_ALLOW_USER_PROXY_BOTS, true);
+  const userProxyAllowedSenderIds = prefixedIds(
+    env.SLACK_USER_PROXY_ALLOWED_SENDER_IDS,
+    /^[UW][A-Z0-9]+$/u,
+  );
+  const allowedBots = optionalPolicyIds(env.SLACK_ALLOWED_BOT_IDS, /^B[A-Z0-9]+$/u);
+  const allowedApps = optionalPolicyIds(env.SLACK_ALLOWED_APP_IDS, /^A[A-Z0-9]+$/u);
+  const blockedBotIds = prefixedIds(env.SLACK_BLOCKED_BOT_IDS, /^B[A-Z0-9]+$/u);
+  const blockedAppIds = prefixedIds(env.SLACK_BLOCKED_APP_IDS, /^A[A-Z0-9]+$/u);
   const targetUserIds = ids(env.SLACK_TARGET_USER_IDS);
   const targetSubteamIds = ids(env.SLACK_TARGET_SUBTEAM_IDS);
   const releaseApproval = releaseApprovalConfig(env);
@@ -142,6 +159,14 @@ export function loadRelayConfig(
     allowedSenderIds: allowedSenders.ids,
     allowAllSenders: allowedSenders.all,
     blockedSenderIds,
+    allowUserProxyBots,
+    userProxyAllowedSenderIds,
+    allowedBotIds: allowedBots.ids,
+    allowAllBots: allowedBots.all,
+    allowedAppIds: allowedApps.ids,
+    allowAllApps: allowedApps.all,
+    blockedBotIds,
+    blockedAppIds,
     ...releaseApproval,
     targetUserIds,
     targetSubteamIds,
@@ -208,6 +233,37 @@ function policyIds(value: string): { ids: Set<string>; all: boolean } {
   const parsed = ids(normalized);
   if (!parsed.size) throw new Error("invalid_allowlist");
   return { ids: parsed, all: false };
+}
+function prefixedIds(value: string | undefined, pattern: RegExp): Set<string> {
+  const parsed = ids(value);
+  for (const id of parsed) {
+    if (!pattern.test(id)) throw new Error("invalid_identifier");
+  }
+  return parsed;
+}
+function optionalPolicyIds(
+  value: string | undefined,
+  pattern?: RegExp,
+): {
+  ids: Set<string>;
+  all: boolean;
+} {
+  const normalized = (value ?? "").trim();
+  if (!normalized) return { ids: new Set(), all: false };
+  const parsed = policyIds(normalized);
+  if (pattern && !parsed.all) {
+    for (const id of parsed.ids) {
+      if (!pattern.test(id)) throw new Error("invalid_identifier");
+    }
+  }
+  return parsed;
+}
+function booleanFlag(value: string | undefined, defaultValue: boolean): boolean {
+  const normalized = (value ?? "").trim().toLowerCase();
+  if (!normalized) return defaultValue;
+  if (normalized === "true" || normalized === "1") return true;
+  if (normalized === "false" || normalized === "0") return false;
+  throw new Error("invalid_boolean");
 }
 function https(value: string): string {
   const url = new URL(value);

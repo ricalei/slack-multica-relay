@@ -594,3 +594,246 @@ describe("Team configuration admission", () => {
     expect(f).not.toHaveBeenCalled();
   });
 });
+
+describe("Bot PR Review 准入与防循环护栏", () => {
+  const prText = "<@U1> 帮忙 review 下 https://github.com/MoeGolibrary/Boarding_Desktop/pull/7353";
+  const multiRouteEnv = {
+    ...env,
+    SLACK_BOT_TOKEN: "xoxb-test",
+    SLACK_BUG_BOT_USER_ID: "UBUG",
+    MULTICA_BUG_WORKSPACE_ID: "bug-ws",
+    MULTICA_BUG_PROJECT_ID: "bug-proj",
+    MULTICA_BUG_AGENT_ID: "bug-agent",
+    SLACK_PROGRESS_BOT_USER_ID: "UPROG",
+    SLACK_PROGRESS_SIGNING_SECRET: "prog-secret",
+    SLACK_PROGRESS_CHANNEL_ID: "C1",
+    MULTICA_PROGRESS_WORKSPACE_ID: "prog-ws",
+    MULTICA_PROGRESS_PROJECT_ID: "prog-proj",
+    MULTICA_PROGRESS_AGENT_ID: "prog-agent",
+  };
+
+  it("默认 fail-closed 拦截未加白现代 Slack App Bot（含 RIntern），配置独立组员代理白名单后自动放行所有组员的个人 Agent 且不影响真人全员发单", async () => {
+    // 1. 默认配置下（未配组员代理白名单），RIntern review-forward 和未加白 bot 一律拦截
+    const defaultFetch = vi.fn<typeof fetch>();
+    const rinternRes = await acceptSlack(
+      request({ ...event, user: "U0CCM7FH1FH", bot_id: "B0CCM7FGH6K", app_id: "A0RINTERN1", text: prText }),
+      env,
+      defaultFetch,
+    );
+    expect(await rinternRes.json()).toEqual({ action: "ignored", reason: "bot_not_allowed" });
+    expect(defaultFetch).not.toHaveBeenCalled();
+
+    // 2. 配置独立组员白名单 SLACK_USER_PROXY_ALLOWED_SENDER_IDS（保持 SLACK_ALLOWED_SENDER_IDS=all 不影响真人）
+    const memberProxyEnv = {
+      ...multiRouteEnv,
+      SLACK_ALLOWED_SENDER_IDS: "all",
+      SLACK_USER_PROXY_ALLOWED_SENDER_IDS: "U2,U3",
+    };
+    const okFetch = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ messageId: "bot-proxy-msg" }));
+    const okRes = await acceptSlack(
+      request({ ...event, user: "U2", bot_id: "BANYCOLLEAGUEAPP1", app_id: "AANYAPP1", text: prText }),
+      memberProxyEnv,
+      okFetch,
+    );
+    expect(okRes.status).toBe(200);
+    expect(await okRes.json()).toEqual({ action: "accepted", queueMessageId: "bot-proxy-msg" });
+    expect(JSON.parse(String(okFetch.mock.calls[0]![1]!.body))).toMatchObject({
+      routeId: "review",
+      senderType: "bot",
+      senderUserId: "U2",
+      sourceBotId: "BANYCOLLEAGUEAPP1",
+      sourceAppId: "AANYAPP1",
+      operation: "dispatch",
+    });
+
+    // 3. 同一份配置下，RIntern（不在组员白名单中）仍被拦截，而公司其他部门真人（U99）发消息仍正常放行
+    const blockedRinternFetch = vi.fn<typeof fetch>();
+    const blockedRinternRes = await acceptSlack(
+      request({ ...event, user: "U0CCM7FH1FH", bot_id: "B0CCM7FGH6K", app_id: "A0RINTERN1", text: prText }),
+      memberProxyEnv,
+      blockedRinternFetch,
+    );
+    expect(await blockedRinternRes.json()).toEqual({ action: "ignored", reason: "bot_not_allowed" });
+    expect(blockedRinternFetch).not.toHaveBeenCalled();
+
+    const otherHumanFetch = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ messageId: "other-human" }));
+    const otherHumanRes = await acceptSlack(
+      request({ ...event, user: "U99", text: prText }),
+      memberProxyEnv,
+      otherHumanFetch,
+    );
+    expect(await otherHumanRes.json()).toEqual({ action: "accepted", queueMessageId: "other-human" });
+
+    // 4. 紧急总开关 SLACK_ALLOW_USER_PROXY_BOTS=false 可一键暂停组员代理机器人
+    const killFetch = vi.fn<typeof fetch>();
+    const killRes = await acceptSlack(
+      request({ ...event, user: "U2", bot_id: "BANYCOLLEAGUEAPP1", app_id: "AANYAPP1", text: prText }),
+      { ...memberProxyEnv, SLACK_ALLOW_USER_PROXY_BOTS: "false" },
+      killFetch,
+    );
+    expect(await killRes.json()).toEqual({ action: "ignored", reason: "bot_not_allowed" });
+    expect(killFetch).not.toHaveBeenCalled();
+  });
+
+  it("拒绝 owner 代理、黑名单 bot/app/sender、releaseApproval 机器人、无 PR URL、机器人汇报、非标准 ID（返回 200 防重试）", async () => {
+    const allowedEnv = {
+      ...releaseEnv,
+      SLACK_ALLOWED_CHANNEL_IDS: "C1",
+      SLACK_ALLOWED_BOT_IDS: "BCOLLEAGUE1,BSELF1,BBLOCKED1,B081PVALKC0",
+      SLACK_ALLOWED_APP_IDS: "ABLOCKED1",
+    };
+    const cases: Array<[string, Record<string, unknown>, Record<string, string>?]> = [
+      ["owner 自己代理机器人", { user: "U1", bot_id: "BSELF1", text: prText }],
+      ["黑名单 bot_id 优先于白名单", { user: "U2", bot_id: "BBLOCKED1", text: prText }, { SLACK_BLOCKED_BOT_IDS: "BBLOCKED1" }],
+      ["黑名单 app_id 优先于白名单", { user: undefined, subtype: "bot_message", app_id: "ABLOCKED1", text: prText }, { SLACK_BLOCKED_APP_IDS: "ABLOCKED1" }],
+      ["黑名单 sender", { user: "U2", bot_id: "BCOLLEAGUE1", text: prText }, { SLACK_BLOCKED_SENDER_IDS: "U2" }],
+      ["release_approval 机器人变体/线程回复", { user: "U081137G64T", bot_id: "B081PVALKC0", app_id: "A080YA0KTJ9", thread_ts: "99.000001", text: prText }],
+      ["不含 PR URL 的机器人消息", { user: "U2", bot_id: "BCOLLEAGUE1", text: "<@U1> 请看一下" }],
+      [":robot_face: 汇报消息", { user: "U2", bot_id: "BCOLLEAGUE1", text: `:robot_face: ${prText}` }],
+      ["Unicode 🤖 汇报消息", { user: "U2", bot_id: "BCOLLEAGUE1", text: `<@U1> 🤖 ${prText}` }],
+      ["未加白的纯系统 App bot", { user: undefined, subtype: "bot_message", bot_id: "BSYS1", app_id: "ASYS1", text: prText }],
+      ["缺少 bot_id/app_id 的 bot_message", { user: undefined, subtype: "bot_message", text: prText }],
+      ["非标准 bot_id 返回 200 ignored 而非 400", { user: "U2", bot_id: "bad_bot_id", text: prText }],
+    ];
+    for (const [_label, override, extraEnv] of cases) {
+      const fetcher = vi.fn<typeof fetch>();
+      const res = await acceptSlack(request({ ...event, ...override }), { ...allowedEnv, ...extraEnv }, fetcher);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ action: "ignored", reason: "bot_not_allowed" });
+      expect(fetcher).not.toHaveBeenCalled();
+    }
+  });
+
+  it("严格隔离 bug / progress 路由、自家 bot、DM 频道与 message_changed", async () => {
+    const ignoredCases: Array<[string, Record<string, unknown>, Record<string, string>?]> = [
+      ["自家 BugBot", { user: "UBUG", bot_id: "BBUG1", text: prText }],
+      ["自家 ProgressBot", { user: "UPROG", bot_id: "BPROG1", text: prText }],
+      ["@BugBot 的机器人消息", { user: "U2", bot_id: "BCOLLEAGUE1", text: "<@UBUG> 修 bug https://github.com/a/b/pull/1" }],
+      ["同时 @BugBot 和 @U1 不串线到 review", { user: "U2", bot_id: "BCOLLEAGUE1", text: `<@UBUG> ${prText}` }],
+      ["DM 频道即便是 allowAllChannels", { channel: "D123456", user: "U2", bot_id: "BCOLLEAGUE1", text: prText }, { SLACK_ALLOWED_CHANNEL_IDS: "all" }],
+      ["机器人编辑消息 message_changed", { subtype: "message_changed", user: "U2", bot_id: "BCOLLEAGUE1", text: prText }],
+    ];
+    for (const [_label, override, extraEnv] of ignoredCases) {
+      const fetcher = vi.fn<typeof fetch>();
+      const res = await acceptSlack(request({ ...event, ...override }), { ...multiRouteEnv, ...extraEnv }, fetcher);
+      expect(await res.json()).toEqual({ action: "ignored" });
+      expect(fetcher).not.toHaveBeenCalled();
+    }
+    // progress endpoint must never accept bot messages
+    const progressBody = JSON.stringify({
+      type: "event_callback",
+      team_id: "T1",
+      event: { type: "app_mention", channel: "C1", user: "U2", bot_id: "BCOLLEAGUE1", ts: "100.000001", text: `<@UPROG> ${prText}` },
+    });
+    const ts = String(Math.floor(Date.now() / 1000));
+    const progReq = new Request("https://relay.test/api/slack/progress", {
+      method: "POST",
+      headers: {
+        "x-slack-request-timestamp": ts,
+        "x-slack-signature": "v0=" + createHmac("sha256", "prog-secret").update(`v0:${ts}:${progressBody}`).digest("hex"),
+      },
+      body: progressBody,
+    });
+    const progFetch = vi.fn<typeof fetch>();
+    const progRes = await acceptSlack(progReq, multiRouteEnv, progFetch, "progress");
+    expect(await progRes.json()).toEqual({ action: "ignored" });
+    expect(progFetch).not.toHaveBeenCalled();
+  });
+
+  it("放行白名单纯系统 App/Webhook bot（无 user 且未配 bug/progress 路由），消费时建卡保留 bot 来源信息", async () => {
+    const botEnv = { ...env, SLACK_ALLOWED_BOT_IDS: "BOPC1" };
+    const enqueueFetch = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ messageId: "bot-app-msg" }));
+    const res = await acceptSlack(
+      request({ ...event, user: undefined, subtype: "bot_message", bot_id: "BOPC1", app_id: "AOPC1", text: prText }),
+      botEnv,
+      enqueueFetch,
+    );
+    expect(res.status).toBe(200);
+    const queued = JSON.parse(String(enqueueFetch.mock.calls[0]![1]!.body));
+    expect(queued).toMatchObject({ routeId: "review", senderType: "bot", sourceBotId: "BOPC1", sourceAppId: "AOPC1", operation: "dispatch" });
+    expect(queued.senderUserId).toBeUndefined();
+
+    const kv = new Map<string, string>();
+    let createdDescription = "";
+    const consumeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url === env.KV_REST_API_URL) {
+        const [command, key, value] = JSON.parse(String(init?.body));
+        if (command === "GET") return Response.json({ result: kv.get(key) ?? null });
+        if (command === "SET") { kv.set(key, value); return Response.json({ result: "OK" }); }
+        if (command === "EVAL") return Response.json({ result: 1 });
+      }
+      if (url.includes("/api/issues/search?")) return Response.json({ issues: [] });
+      if (url.includes("/api/agents/")) return Response.json({ id: "agent", workspace_id: "ws", model: "gpt-6.1-terra", service_tier: "priority" });
+      if (url.endsWith("/api/issues") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        createdDescription = body.description;
+        return Response.json({ id: "bot-issue-1", title: body.title });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+    const consumeRes = await consumeQueue(
+      new Request(botEnv.RELAY_CONSUMER_URL, { method: "POST", body: JSON.stringify(queued) }),
+      botEnv,
+      consumeFetch,
+    );
+    expect(consumeRes.status).toBe(200);
+    expect(await consumeRes.json()).toEqual({ action: "created", issueId: "bot-issue-1" });
+    expect(createdDescription).toContain("触发来源：机器人（bot=BOPC1, app=AOPC1）");
+    expect(createdDescription).toContain('"senderType": "bot"');
+  });
+
+  it("消费阶段重新校验 bot 黑名单/自家 bot，并永久拒绝伪造 bot cancel 或跨路由载荷", async () => {
+    const f = vi.fn<typeof fetch>();
+    const blockedRes = await consumeQueue(
+      new Request(env.RELAY_CONSUMER_URL, {
+        method: "POST",
+        body: JSON.stringify({
+          teamId: "T1", channelId: "C1", messageTs: "100.000001", threadTs: "100.000001",
+          senderType: "bot", senderUserId: "U2", sourceBotId: "BLATERBLOCKED1",
+          text: prText, mention: { type: "user", id: "U1" }, operation: "dispatch",
+        }),
+      }),
+      { ...env, SLACK_BLOCKED_BOT_IDS: "BLATERBLOCKED1" },
+      f,
+    );
+    expect(await blockedRes.json()).toEqual({ action: "ignored", reason: "policy_changed" });
+
+    const ownBotRes = await consumeQueue(
+      new Request(multiRouteEnv.RELAY_CONSUMER_URL, {
+        method: "POST",
+        body: JSON.stringify({
+          teamId: "T1", channelId: "C1", messageTs: "100.000001", threadTs: "100.000001",
+          senderType: "bot", senderUserId: "UPROG", sourceBotId: "BPROG1",
+          text: prText, mention: { type: "user", id: "U1" }, operation: "dispatch",
+        }),
+      }),
+      multiRouteEnv,
+      f,
+    );
+    expect(await ownBotRes.json()).toEqual({ action: "ignored", reason: "policy_changed" });
+
+    for (const forged of [
+      {
+        teamId: "T1", channelId: "C1", messageTs: "100.000001", threadTs: "100.000001",
+        senderType: "bot", senderUserId: "U2", sourceBotId: "BCOLLEAGUE1",
+        text: prText, mention: { type: "user", id: "U1" }, operation: "cancel",
+      },
+      {
+        routeId: "bug", routeTarget: "a".repeat(64), taskType: "bug_resolver",
+        teamId: "T1", channelId: "C1", messageTs: "100.000001", threadTs: "100.000001",
+        senderType: "bot", senderUserId: "U2", sourceBotId: "BCOLLEAGUE1",
+        text: prText, mention: { type: "user", id: "UBUG" }, operation: "dispatch",
+      },
+    ]) {
+      const res = await consumeQueue(
+        new Request(env.RELAY_CONSUMER_URL, { method: "POST", body: JSON.stringify(forged) }),
+        multiRouteEnv,
+        f,
+      );
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ action: "rejected", error: "invalid_event", retryable: false });
+    }
+    expect(f).not.toHaveBeenCalled();
+  });
+});

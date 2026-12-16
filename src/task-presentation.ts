@@ -72,7 +72,7 @@ export function compactEvent(event: SlackThreadEvent): SlackThreadEvent {
     channelId: event.channelId,
     messageTs: event.messageTs,
     threadTs: event.threadTs,
-    senderUserId: event.senderUserId,
+    ...(event.senderUserId ? { senderUserId: event.senderUserId } : {}),
     text: event.text,
     ...(event.routeId ? { routeId: event.routeId, routeTarget: event.routeTarget } : {}),
   };
@@ -80,6 +80,7 @@ export function compactEvent(event: SlackThreadEvent): SlackThreadEvent {
     event.taskType === "release_approval"
       ? {
           ...base,
+          senderUserId: event.senderUserId,
           taskType: "release_approval",
           operation: "dispatch",
           releaseApproval: {
@@ -92,6 +93,9 @@ export function compactEvent(event: SlackThreadEvent): SlackThreadEvent {
       : {
           ...base,
           ...(event.taskType ? { taskType: event.taskType } : {}),
+          ...(event.senderType ? { senderType: event.senderType } : {}),
+          ...(event.sourceBotId ? { sourceBotId: event.sourceBotId } : {}),
+          ...(event.sourceAppId ? { sourceAppId: event.sourceAppId } : {}),
           ...(event.operation ? { operation: event.operation } : {}),
           mention: { type: event.mention.type, id: event.mention.id },
         };
@@ -161,12 +165,25 @@ export function formatTaskDescription(
       3,
     ),
   );
+  const botOrigin =
+    event.taskType !== "release_approval" && event.senderType === "bot"
+      ? [
+          `- 触发来源：机器人（${[
+            event.sourceBotId ? `bot=${event.sourceBotId}` : "",
+            event.sourceAppId ? `app=${event.sourceAppId}` : "",
+            event.senderUserId ? `user=${event.senderUserId}` : "",
+          ]
+            .filter(Boolean)
+            .join(", ")}）`,
+        ]
+      : [];
   const render = (value: string) => [
     marker,
     followup ? "## Slack thread 后续消息" : "## Slack 原始消息",
     quoteMessage(decodeSlack(clip(event.text, 4096))) + (Buffer.byteLength(event.text) > 4096 ? "\n> （展示已截断，完整请求见数据区）" : ""),
     "## 来源",
     `- Slack 频道：[打开频道](${channelUrl})`,
+    ...botOrigin,
     `- 触发时间：${time}`,
     `- 附件：${Array.isArray(payload.files) ? payload.files.length : 0}${payload.filesTruncated ? "+" : ""} 个`,
     "## 事件上下文",

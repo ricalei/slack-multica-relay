@@ -6,7 +6,12 @@ import {
   findTargetMention,
   isCancelCommand,
   canCancelTask,
+  isSlackId,
   isSupportedMessage,
+  isSupportedBotMessage,
+  extractBotIdentity,
+  isValidBotMentionFields,
+  isBotMessageAdmitted,
   isOwnerGroupWithoutSelfMention,
   type SlackMessageEvent,
 } from "./mentions.js";
@@ -61,12 +66,13 @@ function hasBotAuthorization(body: Record<string, unknown>, botUserId: string): 
 }
 function routeConfig(id: "review" | "bug" | "progress", config: RelayConfig): RelayConfig | undefined {
   if (id === "review") return config;
+  const closedBots = { allowUserProxyBots: false, userProxyAllowedSenderIds: new Set<string>(), allowAllBots: false, allowedBotIds: new Set<string>(), allowAllApps: false, allowedAppIds: new Set<string>() };
   if (id === "progress") {
     const progress = config.progressRoute;
     if (!progress) return undefined;
     const { allowedSenderIds, allowAllSenders, allowedChannelIds, allowAllChannels, slackReactionToken, ...progressApi } = progress;
     return {
-      ...config, ...progressApi,
+      ...config, ...progressApi, ...closedBots,
       allowedChannelIds, allowAllChannels,
       slackReactionToken: slackReactionToken ?? "",
       ...(allowAllSenders !== undefined && allowedSenderIds !== undefined
@@ -81,7 +87,7 @@ function routeConfig(id: "review" | "bug" | "progress", config: RelayConfig): Re
   const { allowedSenderIds, allowAllSenders, ...bugApi } = bug;
   return {
     ...config,
-    ...bugApi,
+    ...bugApi, ...closedBots,
     ...(allowAllSenders !== undefined && allowedSenderIds !== undefined
       ? { allowedSenderIds, allowAllSenders }
       : {}),
@@ -122,6 +128,7 @@ function admitted(event: SlackThreadEvent, config: RelayConfig): boolean {
       current.sourceBotId === event.releaseApproval.sourceBotId
     );
   }
+  if (event.senderType === "bot") return isBotMessageAdmitted(event, config);
   const isDmBot =
     isDirectMessageChannel(event.channelId) &&
     (event.routeId === "bug" || event.routeId === "progress");
@@ -136,6 +143,7 @@ function admitted(event: SlackThreadEvent, config: RelayConfig): boolean {
     );
   return (
     event.teamId === config.teamId &&
+    event.senderUserId !== undefined &&
     (isDmBot ||
       config.allowAllChannels ||
       config.allowedChannelIds.has(event.channelId)) &&
@@ -149,11 +157,8 @@ function admitted(event: SlackThreadEvent, config: RelayConfig): boolean {
 function parsedEvent(value: unknown): SlackThreadEvent {
   const invalidBase =
     !record(value) ||
-    ["teamId", "channelId", "senderUserId"].some(
-      (k) =>
-        typeof value[k] !== "string" ||
-        !/^[A-Z][A-Z0-9]+$/u.test(value[k] as string),
-    ) ||
+    !isSlackId(value.teamId) ||
+    !isSlackId(value.channelId) ||
     ["messageTs", "threadTs"].some(
       (k) =>
         typeof value[k] !== "string" || !/^\d+\.\d{1,6}$/u.test(value[k] as string),
@@ -169,34 +174,36 @@ function parsedEvent(value: unknown): SlackThreadEvent {
   if (value.taskType === "release_approval") {
     const approval = value.releaseApproval;
     if (
-      value.operation !== "dispatch" ||
-      value.mention !== undefined ||
+      !isSlackId(value.senderUserId) ||
+      value.senderType !== undefined || value.sourceBotId !== undefined || value.sourceAppId !== undefined ||
+      value.operation !== "dispatch" || value.mention !== undefined ||
       !record(approval) ||
-      typeof approval.version !== "string" ||
-      !/^v\d+\.\d+\.\d+$/u.test(approval.version) ||
+      typeof approval.version !== "string" || !/^v\d+\.\d+\.\d+$/u.test(approval.version) ||
       typeof approval.prUrl !== "string" ||
-      !/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9]\d*$/u.test(
-        approval.prUrl,
-      ) ||
-      typeof approval.sourceAppId !== "string" ||
-      typeof approval.sourceBotId !== "string" ||
-      !/^[A-Z][A-Z0-9]+$/u.test(approval.sourceAppId) ||
-      !/^[A-Z][A-Z0-9]+$/u.test(approval.sourceBotId)
+      !/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9]\d*$/u.test(approval.prUrl) ||
+      !isSlackId(approval.sourceAppId) || !isSlackId(approval.sourceBotId)
     )
       throw new Error("invalid_event");
     return value as unknown as SlackThreadEvent;
   }
+  const senderType = value.senderType;
   if (
+    (senderType !== undefined && senderType !== "human" && senderType !== "bot") ||
     (value.taskType !== undefined && !["mention_review", "bug_resolver", "progress_update"].includes(String(value.taskType))) ||
     ((value.routeId === "bug") !== (value.taskType === "bug_resolver")) ||
     ((value.routeId === "progress") !== (value.taskType === "progress_update")) ||
     (value.routeId === "progress" && value.operation === "cancel") ||
-    (value.operation !== undefined &&
-      value.operation !== "dispatch" &&
-      value.operation !== "cancel") ||
-    !record(value.mention) ||
-    !["user", "subteam"].includes(String(value.mention.type)) ||
+    !record(value.mention) || !["user", "subteam"].includes(String(value.mention.type)) ||
     typeof value.mention.id !== "string"
+  )
+    throw new Error("invalid_event");
+  if (senderType === "bot") {
+    if (!isValidBotMentionFields(value)) throw new Error("invalid_event");
+    return value as unknown as SlackThreadEvent;
+  }
+  if (
+    !isSlackId(value.senderUserId) || value.sourceBotId !== undefined || value.sourceAppId !== undefined ||
+    (value.operation !== undefined && value.operation !== "dispatch" && value.operation !== "cancel")
   )
     throw new Error("invalid_event");
   return value as unknown as SlackThreadEvent;
@@ -339,10 +346,13 @@ export async function acceptSlack(
     isDm &&
     Boolean(config.progressRoute) &&
     hasBotAuthorization(body, config.progressRoute!.botUserId);
+  const isHuman = isSupportedMessage(event);
+  const isBot = !isHuman && source === "primary" && !isDm && isSupportedBotMessage(event);
   if (
-    !isSupportedMessage(event) ||
-    event.user === config.bugRoute?.botUserId ||
-    event.user === config.progressRoute?.botUserId ||
+    (!isHuman && !isBot) ||
+    (typeof event.user === "string" &&
+      (event.user === config.bugRoute?.botUserId ||
+        event.user === config.progressRoute?.botUserId)) ||
     (source === "progress" && event.type !== "app_mention" && !(isAuthorizedProgressDm && event.type === "message"))
   )
     return json({ action: "ignored" });
@@ -360,6 +370,7 @@ export async function acceptSlack(
             : Boolean(findTargetMention(event.text as string, new Set([config.bugRoute.botUserId]), new Set())))
         ? "bug"
         : "review";
+  if (isBot && routeId !== "review") return json({ action: "ignored" });
   if (source === "primary") config = routeConfig(routeId, config)!;
   const mention =
     findTargetMention(
@@ -373,6 +384,17 @@ export async function acceptSlack(
         ? { type: "user" as const, id: config.progressRoute.botUserId }
         : undefined);
   if (!mention) return json({ action: "ignored", reason: "not_addressed" });
+  const botIdentity = isBot ? extractBotIdentity(event) : undefined;
+  const botFields = isBot ? {
+    routeId,
+    senderType: "bot" as const,
+    ...(typeof event.user === "string" && event.user ? { senderUserId: event.user } : {}),
+    ...(botIdentity?.botId ? { sourceBotId: botIdentity.botId } : {}),
+    ...(botIdentity?.appId ? { sourceAppId: botIdentity.appId } : {}),
+    operation: "dispatch" as const,
+  } : undefined;
+  if (botFields && !isValidBotMentionFields(botFields))
+    return json({ action: "ignored", reason: "bot_not_allowed" });
   let payload: SlackThreadEvent;
   try {
     payload = parsedEvent({
@@ -383,7 +405,7 @@ export async function acceptSlack(
       channelId: event.channel,
       messageTs: event.ts,
       threadTs: event.thread_ts ?? event.ts,
-      senderUserId: event.user,
+      ...(botFields ?? { senderUserId: event.user }),
       text: event.text,
       mention,
       ...(event.files ? { files: event.files } : {}),
@@ -393,7 +415,8 @@ export async function acceptSlack(
   }
   payload = compactEvent(payload);
   if (!admitted(payload, config))
-    return json({ action: "ignored", reason: "not_allowed" });
+    return json({ action: "ignored", reason: isBot ? "bot_not_allowed" : "not_allowed" });
+  if (isBot) return publish(payload, config, start, fetchImpl);
   if (payload.routeId !== "bug" && isOwnerGroupWithoutSelfMention(
     payload.text,
     payload.senderUserId,
@@ -512,7 +535,9 @@ export async function consumeQueue(
   if (!admitted(event, config))
     return json({ action: "ignored", reason: "policy_changed" });
   if (
-    event.routeId !== "bug" && event.taskType !== "release_approval" &&
+    event.routeId !== "bug" &&
+    event.taskType !== "release_approval" &&
+    event.senderType !== "bot" &&
     isOwnerGroupWithoutSelfMention(
       event.text,
       event.senderUserId,
@@ -523,14 +548,18 @@ export async function consumeQueue(
     return json({ action: "ignored", reason: "self_group_ignored" });
   // 新消息保留入队时的指令分类，配置变更不能把排队中的取消变成启动任务。
   if (event.taskType !== "release_approval")
-    event.operation ??= isCancelCommand(
-      event.text,
-      config.targetUserIds,
-      config.targetSubteamIds,
-      config.cancelKeywords,
-    )
-      ? "cancel"
-      : "dispatch";
+    event.operation =
+      event.senderType === "bot"
+        ? "dispatch"
+        : (event.operation ??
+          (isCancelCommand(
+            event.text,
+            config.targetUserIds,
+            config.targetSubteamIds,
+            config.cancelKeywords,
+          )
+            ? "cancel"
+            : "dispatch"));
   if (
     event.operation === "cancel" && event.routeId !== "bug" &&
     !canCancelTask(event.senderUserId, config.targetUserIds)

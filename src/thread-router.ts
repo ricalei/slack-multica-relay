@@ -36,17 +36,21 @@ interface SlackEventBase {
   channelId: string;
   messageTs: string;
   threadTs: string;
-  senderUserId: string;
+  senderUserId?: string;
   text: string;
   files?: unknown;
   filesTruncated?: boolean;
 }
 export interface SlackMentionEvent extends SlackEventBase {
   taskType?: "mention_review" | "bug_resolver" | "progress_update";
+  senderType?: "human" | "bot";
+  sourceBotId?: string;
+  sourceAppId?: string;
   mention: MentionMatch;
   operation?: "dispatch" | "cancel";
 }
 export interface SlackReleaseApprovalEvent extends SlackEventBase {
+  senderUserId: string;
   taskType: "release_approval";
   releaseApproval: ReleaseApprovalMatch;
   operation: "dispatch";
@@ -144,7 +148,7 @@ export async function routeSlackThreadEvent(
     if (event.operation === "cancel") {
       // Bug cancellation belongs to the original requester or the configured owner,
       // never to the mentioned Bot. Check before writing cancellation/ignored state.
-      if (event.routeId === "bug" && event.senderUserId !== config.ownerSlackUserId) {
+      if (event.routeId === "bug" && (!event.senderUserId || event.senderUserId !== config.ownerSlackUserId)) {
         const issue = state.issueId
           ? await getIssue(config, state.issueId, fetchImpl)
           : await findIssue(config, marker, fetchImpl);
@@ -166,7 +170,7 @@ export async function routeSlackThreadEvent(
             typeof original.senderUserId !== "string") throw new Error("invalid_thread_state");
           requester = original.senderUserId;
         }
-        if (requester !== event.senderUserId)
+        if (!requester || requester !== event.senderUserId)
           return { action: "ignored", issueId: issue?.id };
       }
       return await cancelThread(event, state, marker, config, save, fetchImpl);

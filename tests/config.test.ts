@@ -73,3 +73,46 @@ describe("release approval configuration", () => {
     );
   });
 });
+
+describe("bot mention review configuration", () => {
+  it("fails closed by default (empty user-proxy sender list and empty bot/app allowlists)", () => {
+    const config = loadRelayConfig(env);
+    expect(config.allowUserProxyBots).toBe(true);
+    expect(config.userProxyAllowedSenderIds.size).toBe(0);
+    expect(config.allowAllBots).toBe(false);
+    expect(config.allowedBotIds.size).toBe(0);
+    expect(config.allowAllApps).toBe(false);
+    expect(config.allowedAppIds.size).toBe(0);
+    expect(config.blockedBotIds.size).toBe(0);
+    expect(config.blockedAppIds.size).toBe(0);
+  });
+
+  it("parses user-proxy member allowlist, bot/app allowlists, blocklists, and kill-switch", () => {
+    const config = loadRelayConfig({
+      ...env,
+      SLACK_ALLOW_USER_PROXY_BOTS: "false",
+      SLACK_USER_PROXY_ALLOWED_SENDER_IDS: "U2, W3",
+      SLACK_ALLOWED_BOT_IDS: "B1, B2",
+      SLACK_ALLOWED_APP_IDS: "all",
+      SLACK_BLOCKED_BOT_IDS: "BSELF",
+      SLACK_BLOCKED_APP_IDS: "ASELF",
+    });
+    expect(config.allowUserProxyBots).toBe(false);
+    expect([...config.userProxyAllowedSenderIds]).toEqual(["U2", "W3"]);
+    expect([...config.allowedBotIds]).toEqual(["B1", "B2"]);
+    expect(config.allowAllApps).toBe(true);
+    expect([...config.blockedBotIds]).toEqual(["BSELF"]);
+    expect([...config.blockedAppIds]).toEqual(["ASELF"]);
+  });
+
+  it("rejects invalid boolean, wrong prefixes, 'all' for proxy senders, or malformed identifiers", () => {
+    expect(() => loadRelayConfig({ ...env, SLACK_ALLOW_USER_PROXY_BOTS: "yes" })).toThrow("invalid_boolean");
+    expect(() => loadRelayConfig({ ...env, SLACK_USER_PROXY_ALLOWED_SENDER_IDS: "all" })).toThrow("invalid_identifier");
+    expect(() => loadRelayConfig({ ...env, SLACK_USER_PROXY_ALLOWED_SENDER_IDS: "B12345" })).toThrow("invalid_identifier");
+    expect(() => loadRelayConfig({ ...env, SLACK_ALLOWED_BOT_IDS: "bad-id" })).toThrow("invalid_identifier");
+    expect(() => loadRelayConfig({ ...env, SLACK_ALLOWED_BOT_IDS: "U12345" })).toThrow("invalid_identifier");
+    expect(() => loadRelayConfig({ ...env, SLACK_BLOCKED_BOT_IDS: "U12345" })).toThrow("invalid_identifier");
+    expect(() => loadRelayConfig({ ...env, SLACK_ALLOWED_APP_IDS: "B12345" })).toThrow("invalid_identifier");
+    expect(() => loadRelayConfig({ ...env, SLACK_BLOCKED_APP_IDS: "B12345" })).toThrow("invalid_identifier");
+  });
+});
