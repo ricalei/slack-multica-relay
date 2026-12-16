@@ -260,13 +260,17 @@ describe("signed personal ingress", () => {
   it("routes a validated release to Router and closes only after its report", async () => {
     const f = fixture({ SLACK_RELEASE_APPROVAL_CHANNEL_ID: "C1", SLACK_RELEASE_APPROVAL_BOT_ID: "B1",
       SLACK_RELEASE_APPROVAL_APP_ID: "A1" });
-    await f.admit({ ...mention, app_id: "A1", bot_id: "B1", text:
-      "RELEASE APPROVAL REQUIRED\nVERSION v1.2.3\nSTATUS WAITING FOR APPROVAL\n版本 PR： <https://github.com/org/repo/pull/1|v1.2.3>" });
+    const url = "https://github.com/org/repo/pull/1";
+    const text = ["*RELEASE APPROVAL REQUIRED* <@U1>", "```", "┌──────────┐", "│ VERSION   v1.2.3 │",
+      "├──────────┤", "│ STATUS WAITING FOR APPROVAL │", "└──────────┘", "```", "", `版本 PR： <${url}|v1.2.3>`].join("\n");
+    await f.admit({ ...mention, app_id: "A1", bot_id: "B1", text });
     expect((await f.consume()).status).toBe(200);
-    expect(f.items()).toMatchObject([{ entryType: "release", executor: "review", tier: "auto", status: "running" }]);
+    expect(f.items()).toMatchObject([{ entryType: "release", executor: "review", tier: "auto", status: "running",
+      text, prUrls: [url], summary: "RELEASE APPROVAL REQUIRED\nVERSION v1.2.3\nSTATUS WAITING FOR APPROVAL\n版本 PR： v1.2.3" }]);
     await f.report({ issueId: "issue-0", channelId: "C1", messageTs: mention.ts,
       outcome: "approved", summary: "approved" }, env.CHIEF_REVIEW_CALLBACK_TOKEN);
     expect(f.items()[0].status).toBe("done");
+    expect(f.slack.filter(x => x.method === "chat.update").at(-1).blocks[1].elements[0].text).toContain(`<${url}|🔗 PR #1>`);
   });
   it("holds untrusted bot mentions for the owner and honors deny lists", async () => {
     const f = fixture({ SLACK_BLOCKED_BOT_IDS: "BNO" });

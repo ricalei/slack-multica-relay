@@ -1,5 +1,5 @@
 import type { RelayConfig } from "./config.js";
-import { type ChiefLedger, type LedgerItem, finished, tsPattern } from "./chief-ledger.js";
+import { type ChiefLedger, type LedgerItem, cardSummary, finished, safePrUrls, tsPattern } from "./chief-ledger.js";
 import { assertSafe } from "./secret-scan.js";
 import { digest } from "./thread-router.js";
 
@@ -36,21 +36,44 @@ const labels = {
   awaiting_owner: "待本人处理", done: "已办完", dismissed: "已忽略",
 };
 const titles = { pr_review: "PR 审查", release: "发版审批", eyes: "关注", mention: "提及", dm: "私聊" };
+const icons = { open: "🆕", running: "⏳", awaiting_approval: "🟡", awaiting_owner: "🟠", done: "✅", dismissed: "⚪" };
 const plain = (text: string) => ({ type: "plain_text", text });
+const mrkdwn = (text: string) => ({ type: "mrkdwn", text, verbatim: true });
 
-export function card(item: LedgerItem) {
-  const heading = titles[item.entryType] + " · " + labels[item.status] + " · " + item.tier;
+const slackPermalink = /^https:\/\/(?:[a-zA-Z0-9-]+\.)?slack\.com\/archives\/[A-Z0-9]+\/p\d+(?:\?thread_ts=\d+\.\d+&cid=[A-Z0-9]+)?$/u;
+
+function cardLinks(item: LedgerItem): string {
+  let urls = item.blocked ? [] : safePrUrls(item.prUrls ?? item.text ?? "", item.entryType);
+  // Old initial previews are raw prefixes and can end inside a link or its label.
+  if (!item.blocked && !item.prUrls && !urls.length && !item.text?.startsWith(item.summary))
+    urls = safePrUrls(item.summary, item.entryType);
+  const links = urls.map(url => {
+    const number = url.split("/").at(-1);
+    const duplicate = urls.some(other => other !== url && other.endsWith("/" + number));
+    const repo = duplicate ? url.split("/")[4] + " " : "";
+    return `<${url}|🔗 ${repo}PR #${number}>`;
+  });
+  if (item.permalink.length <= 400 && slackPermalink.test(item.permalink))
+    links.push(`<${item.permalink}|💬 查看原消息>`);
+  return links.join(" · ") || "查看原消息";
+}
+
+export function card(item: LedgerItem, c?: RelayConfig) {
+  const title = titles[item.entryType] + " · " + labels[item.status];
+  const heading = `${icons[item.status]} *${title}*  \`${item.tier}\``;
+  const summary = cardSummary(item.summary, c) ?? "敏感内容已拦截";
   const actions = [
     ["done", "我已办完"], ["dismiss", "忽略归档"], ["revise", "补充说明"], ["handoff", "交给助理"],
   ].filter(([key]) => !item.blocked || key === "done" || key === "dismiss");
   return {
-    text: heading,
+    text: title + " · " + item.tier,
     blocks: [
-      { type: "section", block_id: "chief_" + item.id, text: plain(heading + "\n" + item.summary) },
-      { type: "context", elements: [{ type: "mrkdwn", text: "<" + item.permalink + "|查看原消息>" }] },
+      { type: "section", block_id: "chief_" + item.id, text: mrkdwn(heading + "\n" + summary) },
+      { type: "context", elements: [mrkdwn(cardLinks(item))] },
       ...(finished(item) ? [] : [{ type: "actions", elements: actions.map(([key, label]) => ({
         type: "button", action_id: "chief_item_" + key, text: plain(label), value: item.id + ":" + item.revision,
       })) }]),
+      { type: "divider" },
     ],
   };
 }
@@ -120,7 +143,7 @@ export async function syncCard(c: RelayConfig, ledger: ChiefLedger, item: Ledger
   const channel = await openOwnerDm(c, fetchImpl);
   if (item.dmChannelId && channel !== item.dmChannelId) throw new Error("invalid_owner_dm");
   item.dmChannelId = channel;
-  const body = { channel, ...card(item), unfurl_links: false, unfurl_media: false };
+  const body = { channel, ...card(item, c), unfurl_links: false, unfurl_media: false };
   if (!item.dmMessageTs) {
     const recovering = !!item.posting;
     item.dmMessageTs = await postOnce(c, ledger, item, "chief_" + item.id, body, fetchImpl);

@@ -3,7 +3,155 @@ import { auth, dm, env, fixture, mention, pr } from "./chief-fixture.js";
 import { deliverReviewOrChief } from "../src/chief.js";
 import { loadRelayConfig } from "../src/config.js";
 import { applyResult, newItem } from "../src/chief-ledger.js";
+import { card } from "../src/chief-dm.js";
 vi.mock("@upstash/qstash", () => ({ Receiver: class { verify = async () => true; } }));
+
+describe("Chief DM cards", () => {
+  const url = "https://github.com/org/repo/pull/248";
+  const make = (text: string) => newItem("a".repeat(64), { entryType: "pr_review", channelId: "C1",
+    messageTs: "100.001", threadTs: "100.001", requesterId: "U2", manualOnly: false, text });
+
+  it("extracts up to five unique PR targets in source order, independently of the preview", () => {
+    const other = "https://github.com/a-b/c_d.js/pull/42";
+    const urls = [1, 2, 3, 4].map(n => "https://github.com/org/repo/pull/" + n);
+    const item = make("🐱".repeat(200) + ` PR：${url} <${other}|#99> <${url}|duplicate> ${urls.join(" ")}`);
+    expect(item.prUrls).toEqual([url, other, ...urls.slice(0, 3)]);
+    expect(item.summary).toBe("🐱".repeat(179) + "…");
+    expect(card(item).blocks[1]).toMatchObject({ elements: [{ text: expect.stringContaining(`<${other}|🔗 PR #42>`) }] });
+  });
+
+  it("rejects lookalike domains, label URLs, noncanonical paths and partial matches", () => {
+    const invalid = [url.replace("https:", "http:"), url.replace(".com", ".com.evil"),
+      url.replace("org", ".."), url.replace("248", "0"), url.replace("248", "01"),
+      url + "a", url + "/files", url + "?a=1", url + "#issue", url + "%20",
+      "https://evil.test/?next=" + url, "https://evil.test/?list=other," + url,
+      `<https://evil.test/|PR ${url}>`, `<${url}?x|PR>`];
+    const item = make(invalid.join(" "));
+    expect(item.prUrls).toEqual([]);
+    expect(card({ ...item, prUrls: [...invalid, url + "|fake>"] }).blocks[1])
+      .toMatchObject({ elements: [{ text: `<${item.permalink}|💬 查看原消息>` }] });
+  });
+
+  it("keeps the version PR in the five available slots when a release lists other changes first", async () => {
+    const f = fixture();
+    const others = [1, 2, 3, 4, 5].map(n => "https://github.com/org/repo/pull/" + n);
+    const text = others.join("\n") + `\n• *版本 PR：* <${url}|v1.2.3>`;
+    const item = newItem("a".repeat(64), { entryType: "release", channelId: "C1",
+      messageTs: "100.001", threadTs: "100.001", requesterId: "U2", manualOnly: false, text });
+    await f.ledger.save(item);
+    expect(item.prUrls).toEqual([url, ...others.slice(0, 4)]);
+    delete item.prUrls;
+    expect(card(item).blocks[1]).toMatchObject({ elements: [{ text: expect.stringContaining(`<${url}|🔗 PR #248>`) }] });
+  });
+
+  it("refreshes stored PRs when the original changes without replacing a result summary", async () => {
+    const f = fixture();
+    const item = make(url);
+    item.text = url + "1";
+    item.summary = "review complete";
+    await f.ledger.save(item);
+    expect(await f.ledger.get(item.id)).toMatchObject({ prUrls: [url + "1"], summary: "review complete" });
+  });
+
+  it("keeps the recovery ID, escapes untrusted summaries and separates cards after the buttons", () => {
+    const item = make(url);
+    item.status = "running";
+    item.summary = "A & B < C > D <!channel> <https://evil.test|PR #1> https://evil.test";
+    expect(card(item).blocks).toMatchObject([
+      { type: "section", block_id: "chief_" + item.id, text: { type: "mrkdwn", verbatim: true,
+        text: "⏳ *PR 审查 · 处理中*  `auto`\nA &amp; B &lt; C &gt; D &lt;!channel&gt; &lt;https://evil.test|PR #1&gt; https://evil.test" } },
+      { type: "context", elements: [{ type: "mrkdwn", text: `<${url}|🔗 PR #248> · <${item.permalink}|💬 查看原消息>` }] },
+      { type: "actions" }, { type: "divider" },
+    ]);
+  });
+
+  it.each([["open", "🆕"], ["running", "⏳"], ["awaiting_approval", "🟡"], ["awaiting_owner", "🟠"],
+    ["done", "✅"], ["dismissed", "⚪"]] as const)("renders %s with the right controls", (status, icon) => {
+    const { blocks } = card({ ...make("hello"), status });
+    expect(blocks[0]).toMatchObject({ text: { text: expect.stringMatching(new RegExp("^" + icon + " ")) } });
+    expect(blocks.map(b => b.type)).toEqual(status === "done" || status === "dismissed"
+      ? ["section", "context", "divider"] : ["section", "context", "actions", "divider"]);
+  });
+
+  it("recovers PRs from legacy text or summary and never surfaces a blocked source", () => {
+    const item = make(`<${url}|review>`);
+    delete item.prUrls;
+    for (const text of [item.text, "", "review"]) {
+      const legacy = { ...item, text, summary: text === item.text ? "done" : url };
+      expect(card(legacy).blocks[1]).toMatchObject({ elements: [{ text: expect.stringContaining(`<${url}|🔗 PR #248>`) }] });
+    }
+    expect(JSON.stringify(card({ ...item, blocked: true, summary: "blocked" }))).not.toContain(url);
+  });
+
+  it("distinguishes matching PR numbers and ignores unsafe or oversized stored targets", () => {
+    const other = url.replace("repo", "web");
+    const item = make(url);
+    item.prUrls = [url, other, url, url + "1".repeat(3000)];
+    item.permalink += "|fake> <https://evil.test";
+    expect(card(item).blocks[1]).toMatchObject({ elements: [{
+      text: `<${url}|🔗 repo PR #248> · <${other}|🔗 web PR #248>`,
+    }] });
+  });
+
+  it("never promotes a URL in a truncated legacy label or an incomplete PR number", () => {
+    for (const text of [`<https://example.org/|review ${url} ${"a".repeat(160)}>`,
+      "a".repeat(179 - url.length) + " " + url + "?x=1"]) {
+      const item = make(text);
+      delete item.prUrls;
+      item.summary = text.slice(0, 180);
+      expect(card(item).blocks[1]).toMatchObject({ elements: [{ text: `<${item.permalink}|💬 查看原消息>` }] });
+    }
+  });
+
+  it("blocks a formatted secret before dispatch and still delivers one safe DM on retries", async () => {
+    const f = fixture();
+    await f.admit({ ...dm, text: "token: ~REDACTED~" }, auth);
+    for (let i = 0; i < 2; i++) expect((await f.consume()).status).toBe(200);
+    expect(f.items()).toMatchObject([{ status: "awaiting_owner", blocked: true, text: "" }]);
+    expect(f.issues).toHaveLength(0);
+    expect(f.posts).toHaveLength(1);
+    expect(JSON.stringify([f.slack, ...f.kv])).not.toContain("REDACTED");
+  });
+
+  it("checks the rendered callback before closing the item, including on replay", async () => {
+    const f = fixture();
+    await f.admit(dm, auth); await f.consume();
+    const item = f.items()[0];
+    const data = { id: item.id, revision: 1, issueId: item.multicaIssueId, tier: "fyi", summary: "token: `REDACTED`" };
+    for (let i = 0; i < 2; i++) expect((await f.report(data)).status).toBe(200);
+    expect(f.items()).toMatchObject([{ status: "awaiting_owner", blocked: true }]);
+    expect(await f.ledger.listOpen()).toMatchObject([{ id: item.id, status: "awaiting_owner" }]);
+    expect(f.slack.some(x => x.method === "chat.update" && x.ts === item.dmMessageTs)).toBe(true);
+    expect(JSON.stringify([f.slack, ...f.kv])).not.toContain("REDACTED");
+  });
+
+  it.each(["dm", "callback"])("checks %s credentials after formatting is removed and before escaping", async path => {
+    const secret = "test-only-left-01234&test-only-right-56789";
+    const formatted = secret.replace("&", "~&~");
+    const f = fixture({ MULTICA_API_TOKEN: secret });
+    await f.admit({ ...dm, text: path === "dm" ? formatted : "task" }, auth);
+    expect((await f.consume()).status).toBe(200);
+    if (path === "callback") {
+      const item = f.items()[0];
+      const data = { id: item.id, revision: 1, issueId: item.multicaIssueId, tier: "fyi", summary: formatted };
+      for (let i = 0; i < 2; i++) expect((await f.report(data)).status).toBe(200);
+    } else expect(f.issues).toHaveLength(0);
+    expect(f.items()).toMatchObject([{ status: "awaiting_owner", blocked: true }]);
+    expect(JSON.stringify([f.slack, ...f.kv])).not.toContain("test-only-left");
+  });
+
+  it("does not expose URLs from redacted source messages", () => {
+    const item = make(url + " xoxb-" + "Q".repeat(32));
+    expect(item).toMatchObject({ blocked: true, text: "", prUrls: [] });
+    expect(JSON.stringify(card(item))).not.toContain(url);
+  });
+
+  it("bounds escaped text and prevents code fences from spilling into the card", () => {
+    const item = make("test");
+    item.summary = "```" + "&".repeat(4000);
+    expect(card(item).blocks[0]).toMatchObject({ text: { text: expect.stringMatching(/^🆕 .*\n(?:&amp;){1,400}…$/u) } });
+  });
+});
 
 describe("ledger, callbacks and DM delivery", () => {
   it("hard-limits tiers independently of the callback parser", () => {

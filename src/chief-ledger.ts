@@ -19,6 +19,7 @@ export interface Source {
 export interface LedgerItem extends Source {
   id: string;
   permalink: string;
+  prUrls?: string[];
   tier: Tier;
   status: Status;
   dmChannelId?: string;
@@ -55,8 +56,60 @@ export function blockSecret(item: LedgerItem): void {
   item.blocked = item.manualOnly = true;
   item.status = "awaiting_owner";
   item.tier = "manual";
+  item.prUrls = [];
   item.summary = "检测到疑似凭据，内容已拦截。请手动处理。";
   item.draftReply = item.details = undefined;
+}
+
+const prUrl = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9][0-9]*$/u;
+
+// Consume a whole Slack link (including its untrusted label) or a whole bare URL.
+function* linkTargets(text: string, entryType: Source["entryType"]) {
+  if (entryType === "release") {
+    // Keep the release target visible even when five or more individual changes precede it.
+    const version = /^[ \t]*(?:[•*-][ \t]*)?\*?版本[ \t]*PR[：:]\*?[ \t]*<([^<>\s|]+)\|[^>\r\n]+>[ \t]*$/mu.exec(text);
+    if (version) yield version[1];
+  }
+  const links = /<([^<>\s|]+)(?:\|[^<>]*)?>|(?:^|[\s(（\[：:，,])(https?:\/\/[^\s<>，。；！？）]+)/gu;
+  for (const [, target, bare] of text.matchAll(links)) {
+    if (target) yield target;
+    else if (bare.length <= 240) yield bare.replace(/[.,;)\]]+$/u, "");
+  }
+}
+
+export function safePrUrls(source: string | string[], entryType: Source["entryType"]): string[] {
+  const urls = new Set<string>();
+  for (const url of typeof source === "string" ? linkTargets(source, entryType) : source) {
+    // Bound five links plus their labels in one context element. Reject URL dot segments.
+    if (typeof url !== "string" || url.length > 240 || !prUrl.test(url) || /\/\.{1,2}\//u.test(url)) continue;
+    urls.add(url);
+    if (urls.size === 5) break;
+  }
+  return [...urls];
+}
+
+function initialSummary(text: string): string {
+  return text.replace(/<https?:\/\/[^<>|\s]+(?:\|([^<>]*))?>/gu, "$1")
+    .replace(/<(?:@[A-Z0-9]+|!subteam\^[A-Z0-9]+)(?:\|[^<>]*)?>/gu, "")
+    .replace(/[`*]/gu, "").replace(/[\u2500-\u257f]/gu, " ")
+    .replace(/&lt;/gu, "<").replace(/&gt;/gu, ">").replace(/&amp;/gu, "&")
+    .split(/\r?\n/u).map(line => line.replace(/\s+/gu, " ").trim()).filter(Boolean).join("\n") || "查看原消息";
+}
+
+// Removing markup can join fragments into a credential. Check the exact preview before any state transition.
+export function cardSummary(summary: string, c?: RelayConfig): string | undefined {
+  const visible = summary.replace(/[`*~]|(?<!\w)_|_(?!\w)/gu, "");
+  if (hasSecret(summary, c) || (visible !== summary && hasSecret(visible, c))) return;
+  let text = "";
+  for (const char of visible) {
+    const escaped = char === "&" ? "&amp;" : char === "<" ? "&lt;" : char === ">" ? "&gt;" : char;
+    if (text.length + escaped.length > 1800) {
+      text += "…";
+      break;
+    }
+    text += escaped;
+  }
+  if (!hasSecret(text, c)) return text;
 }
 
 export function newItem(id: string, source: Source, c?: RelayConfig): LedgerItem {
@@ -69,11 +122,15 @@ export function newItem(id: string, source: Source, c?: RelayConfig): LedgerItem
     tier: manualOnly ? "manual" : review ? "auto" : "semi",
     executor: review && !manualOnly ? "review" : "chief",
     status: manualOnly ? "awaiting_owner" : "open",
-    summary: source.text.slice(0, 180) || "查看原消息", createdAt: now, updatedAt: now,
+    summary: initialSummary(source.text), createdAt: now, updatedAt: now,
   };
-  if (source.blocked || hasSecret(source.text, c)) {
+  if (source.blocked || hasSecret(source.text, c) || cardSummary(item.summary, c) === undefined) {
     item.text = "";
     blockSecret(item);
+  } else {
+    const chars = Array.from(item.summary);
+    if (chars.length > 180) item.summary = chars.slice(0, 179).join("") + "…";
+    item.prUrls = safePrUrls(source.text, entryType);
   }
   return item;
 }
@@ -89,7 +146,7 @@ export interface ChiefResult {
 // Callback payloads never choose a Slack target, an executor or an arbitrary state.
 export function applyResult(item: LedgerItem, result: ChiefResult, c?: RelayConfig): void {
   if (finished(item) || item.status !== "running") throw new Error("stale_result");
-  if ([result.summary, result.draftReply, result.details].some(s => s && hasSecret(s, c))) {
+  if (cardSummary(result.summary, c) === undefined || [result.draftReply, result.details].some(s => s && hasSecret(s, c))) {
     blockSecret(item);
     return;
   }
@@ -161,6 +218,10 @@ export class ChiefLedger {
   }
 
   async save(item: LedgerItem): Promise<void> {
+    if (!item.blocked) {
+      const urls = safePrUrls(item.text ?? "", item.entryType);
+      if (item.prUrls || urls.length) item.prUrls = urls;
+    }
     item.updatedAt = new Date().toISOString();
     await this.store.set(this.prefix + item.id, JSON.stringify(item), STATE_TTL_SECONDS);
   }
