@@ -1,31 +1,86 @@
 #!/usr/bin/env python3
-"""Read a report from stdin. Only the configured HTTPS relay receives the credential."""
-from http.client import HTTPSConnection, HTTPException
+"""Read a report or current issue from stdin. Only the configured HTTPS relay receives the credential."""
+from http.client import HTTPSConnection, HTTPException, InvalidURL
 import json
 import os
+import re
 import sys
 from urllib.parse import urlencode, urlsplit
 
 
+class ChiefError(ValueError):
+    """Safe CLI diagnostics only. Never include input, credentials or server text."""
+
+
+def unique_keys(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate key")
+    return obj
+
+
+def reject_constant(_):
+    raise ValueError("invalid JSON constant")
+
+
+def json_object(raw):
+    obj = json.loads(raw, object_pairs_hook=unique_keys, parse_constant=reject_constant)
+    if not isinstance(obj, dict):
+        raise ValueError("expected object")
+    return obj
+
+
+def current_query(report):
+    if "description" in report:
+        # Multica has its own revision. Only line two identifies the ledger item and revision.
+        issue_id = report.get("id")
+        description = report["description"]
+        if "issueId" in report or not isinstance(description, str):
+            raise ValueError("invalid issue")
+        match = re.fullmatch(r"<!-- chief:[a-f0-9]{64} -->\r?\n([^\r\n]+)(?:\r?\n)?", description)
+        if not match:
+            raise ValueError("invalid description")
+        report = json_object(match[1])
+    else:
+        issue_id = report.get("issueId")
+    if not isinstance(issue_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", issue_id):
+        raise ValueError("invalid issue ID")
+    item_id, revision = report.get("id"), report.get("revision")
+    if (not isinstance(item_id, str) or not re.fullmatch(r"[a-f0-9]{64}", item_id)
+            or type(revision) is not int or revision <= 0):
+        raise ValueError("invalid instruction")
+    return urlencode({"id": item_id, "revision": revision, "issueId": issue_id})
+
+
 def send(mode, stream, env):
-    url = urlsplit(env["CHIEF_RESULT_URL"])
-    if (url.scheme != "https" or not url.hostname or url.username or url.password
-            or url.path != "/api/multica/chief" or url.query or url.fragment):
-        raise ValueError("invalid endpoint")
     if mode not in ("chief", "review", "open", "current"):
-        raise ValueError("invalid operation")
-    token = env["CHIEF_REVIEW_CALLBACK_TOKEN" if mode == "review" else "CHIEF_CALLBACK_TOKEN"]
+        raise ChiefError("reason=invalid_operation")
+    try:
+        url = urlsplit(env["CHIEF_RESULT_URL"])
+        port = url.port
+    except (KeyError, ValueError):
+        raise ChiefError("reason=invalid_endpoint") from None
+    if (url.scheme != "https" or not url.hostname or url.username is not None
+            or url.path != "/api/multica/chief" or url.query or url.fragment):
+        raise ChiefError("reason=invalid_endpoint")
     data = None
     path = url.path
     if mode != "open":
-        report = json.load(stream)
-        if not isinstance(report, dict):
-            raise ValueError("invalid report")
-        if mode == "current":
-            path += "?" + urlencode({key: report[key] for key in ("id", "revision", "issueId")})
-        else:
-            data = json.dumps(report, ensure_ascii=False).encode()
-    client = HTTPSConnection(url.hostname, url.port, timeout=50)
+        try:
+            report = json_object(stream.read())
+            if mode == "current":
+                path += "?" + current_query(report)
+            else:
+                data = json.dumps(report, ensure_ascii=False).encode()
+        except (ValueError, RecursionError):
+            raise ChiefError("reason=invalid_payload") from None
+    token = env.get("CHIEF_REVIEW_CALLBACK_TOKEN" if mode == "review" else "CHIEF_CALLBACK_TOKEN")
+    if not token:
+        raise ChiefError("reason=missing_token")
+    try:
+        client = HTTPSConnection(url.hostname, port, timeout=50)
+    except InvalidURL:
+        raise ChiefError("reason=invalid_endpoint") from None
     try:
         client.request("POST" if data else "GET", path, data, {
             "Authorization": "Bearer " + token, "Content-Type": "application/json",
@@ -33,25 +88,47 @@ def send(mode, stream, env):
         response = client.getresponse()
         if response.status != 200:
             # Never follow redirects or echo error bodies.
-            raise ValueError("delivery failed", response.status)
-        result = json.loads(response.read())
+            raise ChiefError(f"status={response.status:d}")
+        try:
+            result = json_object(response.read())
+        except (ValueError, RecursionError):
+            raise ChiefError("reason=invalid_response") from None
         if mode == "open":
+            if not isinstance(result.get("items"), list):
+                raise ChiefError("reason=invalid_response")
             return result["items"]
         if mode == "current":
             if result.get("current") is not True:
-                raise ValueError("inactive instruction")
+                raise ChiefError("reason=inactive_instruction")
             return {"current": True}
         if result.get("accepted") is not True:
-            raise ValueError("unconfirmed delivery")
+            raise ChiefError("reason=unconfirmed_delivery")
+        if "status" not in result or "blocked" not in result:
+            raise ChiefError("reason=invalid_response")
         return {"accepted": True, "status": result["status"], "blocked": result["blocked"]}
     finally:
         client.close()
 
 
-if __name__ == "__main__":
+def main():
     try:
+        if len(sys.argv) != 2:
+            raise ChiefError("reason=invalid_operation")
+        if sys.argv[1] == "current" and hasattr(sys.stdin, "reconfigure"):
+            # Reject malformed pipe bytes even in fields that won't be sent to Relay.
+            sys.stdin.reconfigure(encoding="utf-8", errors="strict")
         print(json.dumps(send(sys.argv[1], sys.stdin, os.environ), ensure_ascii=False))
-    except (OSError, HTTPException, LookupError, ValueError, TypeError, AttributeError) as error:
-        status = error.args[1] if len(error.args) == 2 and type(error.args[1]) is int else "unknown"
-        print(f"chief_result_failed status={status}", file=sys.stderr)
-        raise SystemExit(1)
+    except ChiefError as error:
+        diagnostic = str(error)
+    except (OSError, HTTPException):
+        diagnostic = "reason=network_error"
+    except (LookupError, ValueError, TypeError, AttributeError):
+        diagnostic = "reason=request_failed"
+    else:
+        return
+    print(f"chief_result_failed {diagnostic}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
