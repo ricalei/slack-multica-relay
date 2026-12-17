@@ -30,7 +30,13 @@ def json_object(raw):
     return obj
 
 
-def current_query(report):
+def current_identity(report):
+    comments = []
+    if "issue" in report or "comments" in report:
+        if (set(report) != {"issue", "comments"} or not isinstance(report["issue"], dict)
+                or "description" not in report["issue"] or not isinstance(report["comments"], list)):
+            raise ValueError("invalid bundle")
+        report, comments = report["issue"], report["comments"]
     if "description" in report:
         # Multica has its own revision. Only line two identifies the ledger item and revision.
         issue_id = report.get("id")
@@ -49,7 +55,35 @@ def current_query(report):
     if (not isinstance(item_id, str) or not re.fullmatch(r"[a-f0-9]{64}", item_id)
             or type(revision) is not int or revision <= 0):
         raise ValueError("invalid instruction")
-    return urlencode({"id": item_id, "revision": revision, "issueId": issue_id})
+    conflict = False
+    for comment in comments:
+        if not isinstance(comment, dict):
+            raise ValueError("invalid comment")
+        content = comment.get("content")
+        if (comment.get("author_type") != "member" or comment.get("issue_id", issue_id) != issue_id
+                or not isinstance(content, str)):
+            continue
+        match = re.fullmatch(r"<!-- chief-rev:[a-f0-9]{64} -->\r?\n([^\r\n]+)(?:\r?\n)?", content)
+        if not match:
+            continue
+        try:
+            payload = json_object(match[1])
+        except (ValueError, RecursionError):
+            continue
+        candidate = payload.get("revision")
+        if payload.get("id") != item_id or type(candidate) is not int:
+            continue
+        if candidate > revision:
+            report, revision, conflict = payload, candidate, False
+        elif candidate == revision and payload != report:
+            conflict = True
+    if conflict:
+        raise ValueError("conflicting instructions")
+    return {"id": item_id, "revision": revision, "issueId": issue_id}
+
+
+def current_query(report):
+    return urlencode(current_identity(report))
 
 
 def send(mode, stream, env):

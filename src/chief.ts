@@ -1,15 +1,14 @@
 import { createHmac } from "node:crypto";
 import type { RelayConfig } from "./config.js";
 import { ChiefLedger, applyAction, chiefTarget, finished, idPattern, messageContext, newItem, tsPattern, unsafeOwnerText,
-  type LedgerItem, type OwnerAction, type Source } from "./chief-ledger.js";
+  closeChiefIssue, deliverChiefRound, recoverChiefIssue, type LedgerItem, type OwnerAction, type Source } from "./chief-ledger.js";
 import { openOwnerDm, recoverParent, syncCard } from "./chief-dm.js";
 import { enqueue } from "./queue.js";
 import { addSlackEyes } from "./reaction.js";
 import { isBotReportMessage, isBotMessageAdmitted, extractBotIdentity, hasGitHubPrUrl, isSupportedMessage, isUserId, findTargetMention, isCancelCommand } from "./mentions.js";
 import { digest, messageKey, type SlackThreadEvent, type ThreadRouteResult } from "./thread-router.js";
-import { ApiError, createIssue, findIssue } from "./multica-api.js";
 import { compareTimestamp } from "./cancellation.js";
-import { assertSafe, hasSecret } from "./secret-scan.js";
+import { hasSecret } from "./secret-scan.js";
 
 const ignored = () => Response.json({ action: "ignored" });
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -206,44 +205,28 @@ async function reviewInThread(c: RelayConfig, ledger: ChiefLedger, channelId: st
 
 type OwnerTrigger = { channel: string; stamp: string; input?: "text" | "note" };
 
-// Every deliberate new instruction creates a distinct todo. A comment alone does not guarantee a run.
+type Round = Pick<Source, "files" | "attachments"> & { trigger?: OwnerTrigger; note?: string };
+
 export async function startChief(c: RelayConfig, ledger: ChiefLedger, item: LedgerItem, fetchImpl: typeof fetch,
-  trigger?: OwnerTrigger) {
-  const target = c.chief!;
-  const marker = "<!-- chief:" + digest([ledger.prefix, item.id, item.revision].join(":")) + " -->";
-  const title = "Personal Chief " + item.id.slice(0, 16) + " #" + item.revision;
+  round: Round = {}) {
   const { id, revision, entryType, requesterId, permalink, text, files, attachments, notes, summary, manualOnly } = item;
+  if (item.status !== "open") return;
+  await recoverChiefIssue(c, ledger, item, fetchImpl);
+  const { trigger } = round;
   // Only the signed message for this operation can identify a current instruction. Never inherit it on handoff.
   const ownerInput = requesterId === c.ownerSlackUserId && !manualOnly ? trigger?.input : undefined;
   item.ownerMessage = ownerInput && trigger ? { channel: trigger.channel, stamp: trigger.stamp } : undefined;
-  const description = marker + "\n" + JSON.stringify({ id, revision, entryType, requesterId, ownerInput, permalink,
-    text: text.slice(0, 8000), files, attachments, notes: notes.slice(-5), previousDraft: item.previousDraft, summary, manualOnly })
-    .replaceAll("<", "\\u003c").replaceAll(">", "\\u003e").replaceAll("@", "\\u0040");
-  assertSafe(description, c);
-  let issue = await findIssue(target, marker, fetchImpl);
-  if (!issue) {
-    if (item.creating) throw new Error("ambiguous_issue_create");
-    item.creating = true;
-    await ledger.save(item);
-    try {
-      issue = await createIssue(target, title, description, fetchImpl);
-    } catch (e) {
-      if (e instanceof ApiError && e.status >= 400 && e.status < 500) {
-        item.creating = false;
-        await ledger.save(item);
-      }
-      throw e;
-    }
-  }
-  item.creating = false;
-  item.multicaIssueId = issue.id;
-  item.status = "running";
-  await ledger.save(item);
+  const identity = { id, revision, entryType, requesterId, ownerInput, manualOnly };
+  const payload = item.multicaIssueId
+    ? { ...identity, note: round.note ?? "", files: round.files, attachments: round.attachments }
+    : { ...identity, permalink, text: text.slice(0, 8000), files, attachments, notes: notes.slice(-5), summary };
+  await deliverChiefRound(c, ledger, item, fetchImpl, payload);
 }
 
 type Dispatch = () => Promise<ThreadRouteResult>;
 async function deliver(c: RelayConfig, ledger: ChiefLedger, item: LedgerItem, fetchImpl: typeof fetch,
-  dispatch?: Dispatch, trigger?: OwnerTrigger) {
+  dispatch?: Dispatch, round: Round = {}) {
+  const { trigger } = round;
   let result: ThreadRouteResult = { action: "duplicate", issueId: item.multicaIssueId };
   try {
     if (item.status === "open" && item.executor === "review") {
@@ -253,19 +236,25 @@ async function deliver(c: RelayConfig, ledger: ChiefLedger, item: LedgerItem, fe
       item.status = !result.issueId || result.action === "ignored" ? "awaiting_owner" : "running";
       await ledger.save(item);
     } else if (item.status === "open") {
-      await startChief(c, ledger, item, fetchImpl, trigger);
-      result = { action: "created", issueId: item.multicaIssueId };
+      const action = item.multicaIssueId ? "comment_persisted" : "created";
+      await startChief(c, ledger, item, fetchImpl, round);
+      result = { action, issueId: item.multicaIssueId };
     }
   } catch (error) {
     // Surface the open item even when the downstream write is ambiguous.
     await syncCard(c, ledger, item, fetchImpl);
     throw error;
   }
-  const receipt = trigger && result.action === "created"
+  const receipt = trigger && item.status === "running" && item.deliveredRevision === item.revision &&
+    item.eyesRevision !== item.revision
     ? addSlackEyes(c.chief!.botToken, c.teamId, c.chief!.botUserId, trigger.channel, trigger.stamp, fetchImpl)
-      .catch(() => console.warn("chief_eyes_failed"))
+      .then(() => true, () => { console.warn("chief_eyes_failed"); return false; })
     : undefined;
-  await Promise.all([syncCard(c, ledger, item, fetchImpl), receipt]);
+  const [, acknowledged] = await Promise.all([syncCard(c, ledger, item, fetchImpl), receipt]);
+  if (acknowledged) {
+    item.eyesRevision = item.revision;
+    await ledger.save(item);
+  }
   return result;
 }
 
@@ -290,6 +279,9 @@ export async function deliverReviewOrChief(event: Tagged, c: RelayConfig, fetchI
     });
     return result;
   }
+  // A retry of the original event cannot supply the note or files of a newer pending round.
+  const deliverOriginal = (item: LedgerItem) => item.status === "open" && item.operationId !== id
+    ? { action: "ignored" } as const : deliver(c, ledger, item, fetchImpl, dispatch);
   return ledger.locked(id, async () => {
     let item = await ledger.get(id);
     const release = event.taskType === "release_approval";
@@ -305,7 +297,7 @@ export async function deliverReviewOrChief(event: Tagged, c: RelayConfig, fetchI
       if (!review && threadTs !== messageTs && trusted) {
         review = await reviewInThread(c, ledger, channelId, threadTs, fetchImpl);
       }
-      if (item && (!review || !trusted)) return deliver(c, ledger, item, fetchImpl);
+      if (item && (!review || !trusted)) return deliverOriginal(item);
       const context = event.chiefContext?.blocked ? { blocked: true } : messageContext(event.chiefContext ?? {}, c);
       // A blocked unfurl must not cancel a trusted PR or re-review with an independently safe body.
       const next = newItem(id, { entryType: release ? "release" : review ? "pr_review" : "mention",
@@ -331,7 +323,7 @@ export async function deliverReviewOrChief(event: Tagged, c: RelayConfig, fetchI
       await ledger.save(item);
     }
     if (item.executor === "review" && item.status === "open") await ledger.setReviewContext(reviewKey, id);
-    return deliver(c, ledger, item, fetchImpl, dispatch);
+    return deliverOriginal(item);
   });
 }
 
@@ -361,11 +353,20 @@ async function handleAction(c: RelayConfig, ledger: ChiefLedger, data: ActionJob
     if (!item || c.blockedSenderIds.has(item.requesterId) || item.dmChannelId !== data.channel || item.dmMessageTs !== data.stamp) return ignored();
     if (item.operationId !== operationId) {
       if (item.revision !== data.revision || finished(item)) return ignored();
+      if (item.creating) {
+        try { await recoverChiefIssue(c, ledger, item, fetchImpl); }
+        catch (error) {
+          if (data.action !== "done" && data.action !== "dismiss") throw error;
+          console.warn("chief_close_failed");
+        }
+      }
       if (data.note && hasSecret(data.note, c)) item.blocked = true;
       applyAction(item, data.action, operationId, data.note);
       await ledger.save(item);
     }
-    return Response.json(await deliver(c, ledger, item, fetchImpl));
+    const [result] = await Promise.all([deliver(c, ledger, item, fetchImpl, undefined, { note: data.note }),
+      closeChiefIssue(c, item, fetchImpl)]);
+    return Response.json(result);
   });
 }
 
@@ -402,21 +403,22 @@ async function runPersonal(data: Record<string, unknown>, c: RelayConfig, fetchI
         }
         if (!item || !((item.dmChannelId === channel && item.dmMessageTs === thread) ||
             (item.entryType === "dm" && item.channelId === channel && item.messageTs === thread))) return root ? ignored() : undefined;
+        const incoming = context.files?.map(file => ({ ...file, ownerDm: true }));
+        const note = text.slice(0, 2000);
         if (item.operationId !== id) {
           if (item.replies?.includes(id) || finished(item)) return ignored();
           if (item.requesterId === c.ownerSlackUserId && !await ledger.claimOwnerMessage(item, stamp)) return ignored();
+          if (item.creating) await recoverChiefIssue(c, ledger, item, fetchImpl);
           (item.replies ??= []).push(id);
           if (blocked) item.blocked = true;
-          if (context.files) {
-            const incoming = context.files.map(file => ({ ...file, ownerDm: true }));
-            item.files = [...incoming, ...item.files ?? []].slice(0, 5);
-          }
+          if (incoming) item.files = [...incoming, ...item.files ?? []].slice(0, 5);
           if (context.attachments) item.attachments = [...context.attachments, ...item.attachments ?? []].slice(0, 5);
-          applyAction(item, "revise", id, text.slice(0, 2000));
+          applyAction(item, "revise", id, note);
           await ledger.save(item);
         }
         return Response.json(await deliver(c, ledger, item, fetchImpl, undefined,
-          { channel, stamp, input: text.trim() && text.length <= 2000 ? "note" : undefined }));
+          { note, files: incoming, attachments: context.attachments,
+            trigger: { channel, stamp, input: text.trim() && text.length <= 2000 ? "note" : undefined } }));
       });
       if (response) return response;
     }
@@ -459,10 +461,10 @@ async function runPersonal(data: Record<string, unknown>, c: RelayConfig, fetchI
       item = { ...newItem(id, source, c), dmMessageTs, dmChannelId, posting, revision: revision + 1 };
     }
     item ??= newItem(id, source, c);
-    if (item.entryType !== source.entryType || (trigger && item.operationId !== id)) return ignored();
+    if (item.entryType !== source.entryType || item.operationId !== id) return ignored();
     if (trigger && !await ledger.claimOwnerMessage(item, stamp)) return ignored();
     await ledger.save(item);
-    return Response.json(await deliver(c, ledger, item, fetchImpl, undefined, trigger));
+    return Response.json(await deliver(c, ledger, item, fetchImpl, undefined, { trigger }));
   });
 }
 

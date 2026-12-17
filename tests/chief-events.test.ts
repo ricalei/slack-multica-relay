@@ -350,8 +350,8 @@ describe("Owner commands", () => {
       expect(await check.json()).toEqual({ current: false });
     }
     await f.admit({ ...dm, ts: "501.001", thread_ts: f.posts[0].ts, text: "改代码" }, auth); await f.consume();
-    expect(await (await f.current(id, 2, "issue-1")).json()).toEqual({ current: true });
-    expect(await (await f.current(id, 2, "issue-1", env.CHIEF_CALLBACK_TOKEN, { SLACK_BLOCKED_CHANNEL_IDS: "D1" })).json())
+    expect(await (await f.current(id, 2, "issue-0")).json()).toEqual({ current: true });
+    expect(await (await f.current(id, 2, "issue-0", env.CHIEF_CALLBACK_TOKEN, { SLACK_BLOCKED_CHANNEL_IDS: "D1" })).json())
       .toEqual({ current: false });
   });
   it("keeps an early DM reply on its original issue if the parent arrives before a card retry", async () => {
@@ -374,12 +374,13 @@ describe("Owner commands", () => {
     expect(await (await f.current(item.id, 1, "other")).json()).toEqual({ current: false });
     await f.admit({ ...dm, ts: "102.001", thread_ts: item.dmMessageTs, text: "停止" }, auth); await f.consume();
     await f.admit({ ...dm, ts: "101.001", thread_ts: dm.ts, text: "改代码" }, auth); await f.consume();
-    expect(f.issues).toHaveLength(2);
+    expect(f.issues).toHaveLength(1);
+    expect(f.comments).toHaveLength(1);
     expect(f.items()[0].notes).toEqual(["停止"]);
     expect(await (await f.current(item.id, 1, "issue-0")).json()).toEqual({ current: false });
-    expect(await (await f.current(item.id, 2, "issue-1")).json()).toEqual({ current: true });
-    await f.report({ id: item.id, revision: 2, issueId: "issue-1", tier: "semi", summary: "已停止" });
-    expect(await (await f.current(item.id, 2, "issue-1")).json()).toEqual({ current: false });
+    expect(await (await f.current(item.id, 2, "issue-0")).json()).toEqual({ current: true });
+    await f.report({ id: item.id, revision: 2, issueId: "issue-0", tier: "semi", summary: "已停止" });
+    expect(await (await f.current(item.id, 2, "issue-0")).json()).toEqual({ current: false });
   });
   it("recovers an unreadable reaction placeholder when the signed command arrives", async () => {
     const f = fixture();
@@ -429,7 +430,8 @@ describe("Owner commands", () => {
     await f.click({ type: "block_actions", team: { id: "T1" }, user: { id: "U1" }, channel: { id: "D1" },
       message: { ts: item.dmMessageTs }, actions: [{ action_id: "chief_item_handoff", value: item.id + ":1" }] });
     await f.consume();
-    expect(header(f.issues.at(-1)).ownerInput).toBeUndefined();
+    expect(JSON.parse(f.comments.at(-1).content.split("\n")[1]).ownerInput).toBeUndefined();
+    expect(f.items().find(x => x.id === item.id)?.ownerMessage).toBeUndefined();
   });
   it("rejects private, blocked, wrong-team or non-human Owner mentions without falling through to Bug", async () => {
     const f = fixture({ SLACK_ALLOWED_CHANNEL_IDS: "C1,C2,G1", SLACK_BLOCKED_CHANNEL_IDS: "C2" });
@@ -456,7 +458,8 @@ describe("Owner commands", () => {
       await f.admit({ ...dm, text: "按计划修复", ts, thread_ts }, auth);
       await f.consume(); await f.consume();
     }
-    expect(f.issues.map(x => header(x).ownerInput)).toEqual(["text", "note", "note"]);
+    expect(f.issues.map(x => header(x).ownerInput)).toEqual(["text"]);
+    expect(f.comments.map(x => JSON.parse(x.content.split("\n")[1]).ownerInput)).toEqual(["note", "note"]);
     expect(f.items()).toMatchObject([{ revision: 3 }]);
     expect(f.slack.filter(x => x.method === "reactions.add")).toEqual([dm.ts, "101.001", "102.001"]
       .map(timestamp => ({ method: "reactions.add", channel: "D1", name: "eyes", timestamp })));
@@ -479,7 +482,8 @@ describe("Owner commands", () => {
     }
     await f.admit(mention); await f.consume();
     await f.admit({ ...dm, ts: "104.001", text: "修复", thread_ts: f.posts.at(-1).ts }, auth); await f.consume();
-    expect(f.issues.map(x => header(x).ownerInput)).toEqual([undefined, "note", undefined, undefined, undefined, undefined]);
+    expect(f.issues.map(x => header(x).ownerInput)).toEqual([undefined, undefined]);
+    expect(f.comments.map(x => JSON.parse(x.content.split("\n")[1]).ownerInput)).toEqual(["note", undefined, undefined, undefined]);
     expect(header(f.issues.at(-1)).requesterId).toBe("U2");
   });
   it.each(["already_reacted", "missing_scope", "transport"])("keeps delivery successful on %s", async failure => {
@@ -583,12 +587,14 @@ describe("Personal Chief message context", () => {
     await f.admit(mention); await f.consume();
     const reply = { ...dm, ts: "101.001", thread_ts: f.posts[0].ts, text: "", ...context };
     await f.admit(reply, auth); await f.consume(); await f.consume();
-    expect(f.issues).toHaveLength(2);
-    expect(issueData(f.issues[1].description)).toMatchObject({ files: [{ ...file, ownerDm: true }], attachments: [attachment] });
+    expect(f.issues).toHaveLength(1);
+    expect(f.comments).toHaveLength(1);
+    expect(issueData(f.comments[0].content)).toMatchObject({ files: [{ ...file, ownerDm: true }], attachments: [attachment] });
     await f.admit({ ...reply, ts: "102.001", attachments: [{ text: env.CHIEF_CALLBACK_TOKEN }] }, auth);
     await f.consume();
     expect(f.items()[0].blocked).toBe(true);
-    expect(f.issues).toHaveLength(2);
+    expect(f.issues).toHaveLength(1);
+    expect(f.comments).toHaveLength(1);
     expect(JSON.stringify([f.slack, f.queue, [...f.kv]])).not.toContain(env.CHIEF_CALLBACK_TOKEN);
   });
 
@@ -596,12 +602,16 @@ describe("Personal Chief message context", () => {
     const f = fixture();
     await f.admit(dm, auth); await f.consume();
     const item = f.items()[0];
+    delete item.deliveredRevision;
+    await f.ledger.save(item);
+    f.issues[0].description = "<!-- chief:" + digest([f.ledger.prefix, item.id, 1].join(":")) + " -->\n" +
+      f.issues[0].description.split("\n")[1];
     expect(item.files).toBeUndefined();
     expect(item.attachments).toBeUndefined();
     await f.click({ type: "block_actions", team: { id: "T1" }, user: { id: "U1" }, channel: { id: "D1" },
       message: { ts: item.dmMessageTs }, actions: [{ action_id: "chief_item_handoff", value: item.id + ":1" }] });
     await f.consume();
-    expect(issueData(f.issues[1].description)).toMatchObject({ text: dm.text, revision: 2 });
+    expect(issueData(f.comments[0].content)).toMatchObject({ note: "", revision: 2 });
     expect(f.slack.some(s => s.method === "reactions.get" || s.method === "conversations.history")).toBe(false);
   });
 
@@ -655,5 +665,256 @@ describe("Chief attachment isolation", () => {
     expect(f.items()[0]).toMatchObject({ entryType: "release", status: "running", executor: "review" });
     expect(f.posts).toHaveLength(1);
     expect(JSON.stringify([f.slack, f.queue, [...f.kv], f.issues])).not.toContain(credential);
+  });
+});
+
+describe("one Chief issue per item", () => {
+  const reply = { ...dm, ts: "101.001", thread_ts: dm.ts, text: "追加 <@U1>\n改代码", files: [{ id: "F2" }],
+    attachments: [{ title: "new" }] };
+  const revMarker = (prefix: string, id: string, revision: number) =>
+    "<!-- chief-rev:" + digest([prefix, id, revision].join(":")) + " -->";
+
+  it("preserves the original request, delivers only deltas and binds each callback to the latest round", async () => {
+    const f = fixture();
+    await f.admit({ ...dm, files: [{ id: "F1" }], attachments: [{ title: "first" }] }, auth);
+    await f.consume();
+    const { id } = f.items()[0];
+    const marker = "<!-- chief:" + digest([f.ledger.prefix, id].join(":")) + " -->";
+    const { description, title } = f.issues[0];
+    expect(title).toBe("Personal Chief " + id.slice(0, 16));
+    expect(description.split("\n")).toEqual([marker, expect.any(String)]);
+    expect(JSON.parse(description.split("\n")[1])).toMatchObject({ id, revision: 1, ownerInput: "text", text: dm.text });
+    const report = { id, revision: 1, issueId: "issue-0", tier: "semi", summary: "ok", details: "first", draftReply: "draft" };
+    expect((await f.report(report)).status).toBe(200);
+    for (const revision of [2, 3]) {
+      const note = revision === 2 ? reply.text : "";
+      await f.admit(revision === 2 ? reply : { ...dm, ts: "102.001", thread_ts: f.posts[0].ts, text: note,
+        files: [{ id: "F3" }] }, auth);
+      for (let i = 0; i < 2; i++) expect((await f.consume()).status).toBe(200);
+      expect(f.issues).toHaveLength(1);
+      expect(f.issues[0].description).toBe(description);
+      expect(f.comments).toHaveLength(revision - 1);
+      const { content, issue_id } = f.comments.at(-1);
+      expect(issue_id).toBe("issue-0");
+      const lines = content.split("\n");
+      expect(lines).toEqual([revMarker(f.ledger.prefix, id, revision), expect.any(String)]);
+      expect(lines[1]).not.toMatch(/[<>@]/u);
+      expect(JSON.parse(lines[1])).toEqual({ id, revision, entryType: "dm", requesterId: "U1", note, manualOnly: false,
+        files: [{ id: "F" + revision, ownerDm: true }], ...(revision === 2 ? { ownerInput: "note", attachments: reply.attachments } : {}) });
+      const item = f.items()[0];
+      expect(item).toMatchObject({ revision, deliveredRevision: revision, status: "running", multicaIssueId: "issue-0" });
+      for (const key of ["resultHash", "draftReply", "details", "commentingRevision"]) expect(item).not.toHaveProperty(key);
+      expect((await f.report({ ...report, revision: revision - 1 })).status).toBe(409);
+      expect(await (await f.current(id, revision - 1, "issue-0")).json()).toEqual({ current: false });
+      expect(await (await f.current(id, revision, "issue-0")).json()).toEqual({ current: !!note });
+    }
+  });
+
+  it("recovers a lost comment by marker, without blindly retrying a hidden write", async () => {
+    const f = fixture();
+    await f.admit(dm, auth); await f.consume();
+    f.state.loseComment = true;
+    await f.admit(reply, auth);
+    expect((await f.consume()).status).toBe(503);
+    expect(f.items()[0]).toMatchObject({ status: "open", commentingRevision: 2, deliveredRevision: 1 });
+    const saved = f.comments.pop();
+    expect((await f.consume()).status).toBe(503);
+    expect(f.comments).toEqual([]);
+    f.comments.push(saved);
+    expect((await f.consume()).status).toBe(200);
+    expect(f.comments).toHaveLength(1);
+    expect(f.items()[0]).toMatchObject({ status: "running", deliveredRevision: 2 });
+    expect(f.items()[0]).not.toHaveProperty("commentingRevision");
+    expect(await (await f.current(f.items()[0].id, 2, "issue-0")).json()).toEqual({ current: true });
+  });
+
+  it("allows retries only after explicit rejection", async () => {
+    const f = fixture();
+    f.state.issueError = 429;
+    await f.admit(dm, auth);
+    expect((await f.consume()).status).toBe(503);
+    expect(f.items()[0].creating).toBe(false);
+    f.state.issueError = 0;
+    expect((await f.consume()).status).toBe(200);
+    f.state.commentError = 400;
+    await f.admit(reply, auth);
+    expect((await f.consume()).status).toBe(503);
+    expect(f.items()[0]).not.toHaveProperty("commentingRevision");
+    f.state.commentError = 0;
+    expect((await f.consume()).status).toBe(200);
+    expect(f.comments).toHaveLength(1);
+  });
+
+  it("never accepts a quoted marker or an Agent comment as a Relay delivery", async () => {
+    const f = fixture();
+    await f.admit(dm, auth); await f.consume();
+    const marker = revMarker(f.ledger.prefix, f.items()[0].id, 2);
+    const forged = { id: "fake", issue_id: "issue-0", author_type: "agent", content: marker + "\n{}" };
+    f.comments.push(forged, { ...forged, author_type: "member", content: "quote " + marker });
+    await f.admit(reply, auth); await f.consume();
+    expect(f.comments).toHaveLength(3);
+    expect(f.comments.at(-1).content).toContain(marker);
+  });
+
+  it.each(["project_id", "workspace_id", "assignee_id", "assignee_type"])("checks %s before posting", async key => {
+    const f = fixture();
+    await f.admit(dm, auth); await f.consume();
+    f.issues[0][key] = "other";
+    await f.admit(reply, auth);
+    expect((await f.consume()).status).toBe(503);
+    expect(f.comments).toEqual([]);
+    expect(f.items()[0].status).toBe("open");
+  });
+
+  it("separates both direct and callback-driven Router handoffs from the private issue", async () => {
+    for (const viaReport of [true, false]) {
+      const f = fixture();
+      await f.admit(pr); await f.consume();
+      const { id, dmMessageTs } = f.items()[0];
+      if (viaReport) {
+        const report = { issueId: "issue-0", channelId: pr.channel, messageTs: pr.ts, outcome: "not_review", summary: "other" };
+        for (let i = 0; i < 2; i++) expect((await f.report(report, env.CHIEF_REVIEW_CALLBACK_TOKEN)).status).toBe(200);
+      } else {
+        await f.click({ type: "block_actions", team: { id: "T1" }, user: { id: "U1" }, channel: { id: "D1" },
+          message: { ts: dmMessageTs }, actions: [{ action_id: "chief_item_handoff", value: id + ":1" }] });
+        await f.consume();
+      }
+      expect(f.issues.map(i => i.assignee_id)).toEqual(["review-agent", "chief"]);
+      expect(f.items()[0]).toMatchObject({ executor: "chief", multicaIssueId: "issue-1", deliveredRevision: 2 });
+      await f.admit({ ...reply, thread_ts: dmMessageTs }, auth); await f.consume();
+      expect(f.comments).toMatchObject([{ issue_id: "issue-1" }]);
+      expect(f.updates).toEqual([]);
+    }
+  });
+});
+
+describe("Chief queue recovery across operations", () => {
+  it("reconciles a lost first POST when an Owner reply beats the original retry", async () => {
+    const f = fixture();
+    f.state.loseIssue = true;
+    await f.admit(dm, auth);
+    expect((await f.consume()).status).toBe(503);
+    await f.admit({ ...dm, ts: "101.001", thread_ts: dm.ts, text: "新的要求" }, auth);
+    expect((await f.consume()).status).toBe(200);
+    await f.consume(f.queue[0]);
+    expect(f.issues).toHaveLength(1);
+    expect(f.comments).toMatchObject([{ issue_id: "issue-0", content: expect.stringContaining("新的要求") }]);
+    expect(await (await f.current(f.items()[0].id, 2, "issue-0")).json()).toEqual({ current: true });
+  });
+
+  it("never lets an older mention consume the open revision of an eyes card", async () => {
+    const f = fixture();
+    f.state.original = mention;
+    await f.admit({ ...eyes, item: { ...eyes.item, channel: "C1" } });
+    await f.consume();
+    await f.admit({ ...dm, ts: "501.001", thread_ts: f.posts[0].ts, text: "补充说明" }, auth);
+    f.state.commentError = 429;
+    expect((await f.consume()).status).toBe(503);
+    f.state.commentError = 0;
+    await f.admit(mention);
+    await f.consume();
+    expect(f.comments).toEqual([]);
+    expect((await f.consume(f.queue[1])).status).toBe(200);
+    expect(f.comments).toMatchObject([{ content: expect.stringContaining("补充说明") }]);
+  });
+
+  it("can repair an eyes failure on replay without reposting any comment", async () => {
+    const f = fixture();
+    await f.admit(dm, auth); await f.consume();
+    await f.admit({ ...dm, ts: "102.001", thread_ts: dm.ts, text: "补充" }, auth);
+    f.state.reactionFailure = "transport";
+    await f.consume();
+    f.state.reactionFailure = "";
+    await f.consume(); await f.consume();
+    expect(f.slack.filter(s => s.method === "reactions.add" && s.timestamp === "102.001")).toHaveLength(2);
+    expect(f.issues).toHaveLength(1);
+    expect(f.comments).toHaveLength(1);
+  });
+  it("waits for the specific comment run without sending another comment", async () => {
+    const f = fixture();
+    await f.admit(dm, auth); await f.consume();
+    f.state.hideRuns = true;
+    await f.admit({ ...dm, ts: "102.001", thread_ts: dm.ts, text: "补充" }, auth);
+    for (let i = 0; i < 2; i++) expect((await f.consume()).status).toBe(503);
+    expect(f.items()[0]).toMatchObject({ status: "open", deliveredRevision: 1 });
+    expect(await (await f.current(f.items()[0].id, 2, "issue-0")).json()).toEqual({ current: false });
+    f.state.hideRuns = false;
+    expect((await f.consume()).status).toBe(200);
+    expect(f.comments).toHaveLength(1);
+    expect(f.items()[0]).toMatchObject({ status: "running", deliveredRevision: 2 });
+  });
+
+  it.each(["cancelled", "failed", "completed"])("never authorizes recovery on a %s run alone", async status => {
+    const f = fixture();
+    await f.admit(dm, auth); await f.consume();
+    f.state.loseComment = true;
+    await f.admit({ ...dm, ts: "102.001", thread_ts: dm.ts, text: "修复" }, auth);
+    expect((await f.consume()).status).toBe(503);
+    f.state.runStatus = status;
+    expect((await f.consume()).status).toBe(503);
+    expect(f.comments).toHaveLength(1);
+    expect(f.items()[0].status).toBe("open");
+    expect(await (await f.current(f.items()[0].id, 2, "issue-0")).json()).toEqual({ current: false });
+    expect(f.slack.filter(s => s.method === "reactions.add" && s.timestamp === "102.001")).toEqual([]);
+  });
+
+  it("recovers an early callback only against an unmodified pending comment and active run", async () => {
+    const f = fixture();
+    await f.admit(dm, auth); await f.consume();
+    f.state.loseComment = true;
+    await f.admit({ ...dm, ts: "102.001", thread_ts: dm.ts, text: "修复" }, auth);
+    expect((await f.consume()).status).toBe(503);
+    const report = { id: f.items()[0].id, revision: 2, issueId: "issue-0", tier: "semi", summary: "早到回执" };
+    expect((await f.report({ ...report, revision: 1 })).status).toBe(409);
+    const { content } = f.comments[0];
+    f.comments[0].content += "tampered";
+    expect((await f.report(report)).status).toBe(503);
+    f.comments[0].content = content;
+    f.state.hideRuns = true;
+    expect((await f.report(report)).status).toBe(503);
+    f.state.hideRuns = false;
+    f.state.runStatus = "running";
+    expect((await f.report(report)).status).toBe(200);
+    f.state.runStatus = "completed";
+    expect((await f.consume()).status).toBe(200);
+    expect(f.comments).toHaveLength(1);
+    expect(f.items()[0]).toMatchObject({ deliveredRevision: 2, status: "awaiting_approval", summary: "早到回执" });
+  });
+
+  it("resumes a prior private issue when a late PR returns from Router", async () => {
+    const f = fixture();
+    f.state.original = pr;
+    await f.admit({ ...eyes, item: { ...eyes.item, channel: "C1" } }); await f.consume();
+    const { id, dmMessageTs } = f.items()[0];
+    await f.click({ type: "block_actions", team: { id: "T1" }, user: { id: "U1" }, channel: { id: "D1" },
+      message: { ts: dmMessageTs }, actions: [{ action_id: "chief_item_handoff", value: id + ":1" }] });
+    await f.consume();
+    await f.admit(pr); await f.consume();
+    expect(f.issues.map(x => x.assignee_id)).toEqual(["chief", "review-agent"]);
+    const report = { channelId: "C1", messageTs: pr.ts, issueId: "issue-1", outcome: "not_review", summary: "other" };
+    expect((await f.report(report, env.CHIEF_REVIEW_CALLBACK_TOKEN)).status).toBe(200);
+    expect(f.issues).toHaveLength(2);
+    expect(f.comments).toMatchObject([{ issue_id: "issue-0" }]);
+    expect(JSON.parse(f.comments[0].content.split("\n")[1])).toMatchObject({ id, revision: 4, note: "" });
+    expect(f.items()[0]).toMatchObject({ revision: 4, deliveredRevision: 4, multicaIssueId: "issue-0" });
+  });
+
+  it.each(["done", "dismiss"])("recovers a lost create before %s, including legacy markers", async action => {
+    for (const legacy of [false, true]) {
+      const f = fixture();
+      f.state.loseIssue = true;
+      await f.admit(dm, auth);
+      expect((await f.consume()).status).toBe(503);
+      const { id, dmMessageTs } = f.items()[0];
+      if (legacy) f.issues[0].description = "<!-- chief:" + digest([f.ledger.prefix, id, 1].join(":")) + " -->\n" +
+        f.issues[0].description.split("\n")[1];
+      await f.click({ type: "block_actions", team: { id: "T1" }, user: { id: "U1" }, channel: { id: "D1" },
+        message: { ts: dmMessageTs }, actions: [{ action_id: "chief_item_" + action, value: id + ":1" }] });
+      expect((await f.consume()).status).toBe(200);
+      await f.consume(f.queue[0]);
+      expect(f.updates).toEqual([{ id: "issue-0", workspace: "personal", status: "done", suppress_run: true }]);
+      expect(f.items()[0].multicaIssueId).toBe("issue-0");
+      expect(f.issues).toHaveLength(1);
+    }
   });
 });

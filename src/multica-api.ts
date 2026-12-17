@@ -3,6 +3,7 @@ export interface MulticaIssue {
   title: string;
   description?: string | null;
   status?: string;
+  workspace_id?: string;
   project_id?: string | null;
   assignee_id?: string | null;
   assignee_type?: string | null;
@@ -10,6 +11,8 @@ export interface MulticaIssue {
 export interface MulticaComment {
   id: string;
   content: string;
+  author_type?: string;
+  issue_id?: string;
   trigger_outcomes?: unknown;
 }
 export interface ApiConfig {
@@ -213,9 +216,10 @@ export async function findComment(
   issueId: string,
   marker: string,
   fetchImpl: typeof fetch = fetch,
+  accept?: (comment: MulticaComment) => boolean,
 ): Promise<MulticaComment | undefined> {
   for await (const page of issueCommentPages(config, issueId, fetchImpl)) {
-    const match = page.find((comment) => comment.content.includes(marker));
+    const match = page.find((comment) => comment.content.includes(marker) && (!accept || accept(comment)));
     if (match) return match;
   }
 }
@@ -285,6 +289,9 @@ export async function createComment(
 }
 
 export interface IssueRun {
+  trigger_comment_id?: string;
+  delivered_comment_ids?: string[];
+  coalesced_comment_ids?: string[];
   id: string;
   issue_id: string;
   workspace_id: string;

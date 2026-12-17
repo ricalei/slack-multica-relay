@@ -77,6 +77,50 @@ class ChiefResultTest(unittest.TestCase):
                     "GET", f"/api/multica/chief?id={ITEM_ID}&revision=3&issueId=issue-1", None,
                     {"Authorization": "Bearer chief", "Content-Type": "application/json"})
 
+    def test_current_selects_the_highest_scoped_member_round_and_sends_only_identity(self):
+        self.response.read.return_value = b'{"current":true}'
+        marker = "<!-- chief-rev:" + "2" * 64 + " -->"
+        def comment(revision, **fields):
+            line = json.dumps(dict(PAYLOAD, revision=revision, note="sensitive"))
+            return {"author_type": "member", "content": marker + "\n" + line, **fields}
+
+        fake = comment(100)["content"]
+        ignored = [
+            comment(100, author_type="agent"), comment(100, issue_id="other"), comment(100, author_type="Member"),
+            comment(100, content=fake.replace(ITEM_ID, "f" * 64)), {"content": fake},
+            comment(100, content="quote " + fake), comment(100, content=fake.upper()),
+            comment(100, content=fake + "\nextra"), comment(100, content=fake.replace("chief-rev", "chief")),
+            comment(100, content=fake.replace('{"id"', '{"revision":99, "id"')),
+            comment(100, content=marker + "\nnot JSON"), comment(100, content=marker + "\n[]"),
+            comment(100, content=None), comment(100, content=marker + "\n" + json.dumps({"nested": PAYLOAD})),
+            *(comment(v) for v in (None, 0, -1, "100", 100.0, True, False)),
+        ]
+        for comments, revision in [([], 3), ([comment(1), *ignored], 3),
+                                   ([comment(7), *ignored, comment(5)], 7)]:
+            with self.subTest(revision=revision):
+                self.connect.reset_mock()
+                self.run_cli({"issue": ISSUE, "comments": comments})
+                self.connect.return_value.request.assert_called_once_with(
+                    "GET", f"/api/multica/chief?id={ITEM_ID}&revision={revision}&issueId=issue-1", None,
+                    {"Authorization": "Bearer chief", "Content-Type": "application/json"})
+
+    def test_current_rejects_conflicting_payloads_for_the_same_latest_revision(self):
+        marker = "<!-- chief-rev:" + "2" * 64 + " -->\n"
+        comments = [{"author_type": "member", "content": marker + json.dumps(dict(PAYLOAD, revision=4, note=note))}
+                    for note in ("stop", "implement")]
+        self.run_cli({"issue": ISSUE, "comments": comments}, "reason=invalid_payload")
+        self.connect.assert_not_called()
+
+    def test_current_rejects_ambiguous_or_invalid_composite_before_network(self):
+        bundle = {"issue": ISSUE, "comments": []}
+        for data in [{"issue": ISSUE}, {"comments": []}, dict(bundle, issue=None), dict(bundle, issue=DIRECT),
+                     dict(bundle, issue=dict(ISSUE, description="private")), dict(bundle, comments={}),
+                     dict(bundle, comments=None), dict(bundle, comments=[None]), dict(bundle, issueId="issue-1"),
+                     dict(bundle, revision=3), dict(DIRECT, comments=[]), dict(ISSUE, comments=[])]:
+            with self.subTest(data=data):
+                self.run_cli(data, "reason=invalid_payload")
+        self.connect.assert_not_called()
+
     def test_current_rejects_invalid_fields_before_connecting(self):
         for key, values in [
             ("id", [None, 1, "a" * 63, "a" * 65, "A" * 64, "g" * 64, ITEM_ID + "\n"]),

@@ -37,9 +37,11 @@ function signed(body: string, secret: string) {
 export function fixture(overrides: NodeJS.ProcessEnv = {}) {
   const cfg = { ...env, ...overrides };
   const queue: any[] = [], slack: any[] = [], issues: any[] = [], posts: any[] = [], comments: any[] = [];
+  const updates: any[] = [];
   const dedup: (string | null)[] = [];
   const kv = new Map<string, string>();
-  const state = { bot: "UBUG", dmUser: "U1", member: true, loseIssue: false, loseCard: false, reactionFailure: "",
+  const state = { bot: "UBUG", dmUser: "U1", member: true, loseIssue: false, issueError: 0,
+    runStatus: "queued", hideRuns: false, loseComment: false, commentError: 0, updateError: 0, loseCard: false, reactionFailure: "",
     original: { ...mention, text: "私聊消息", thread_ts: "90.001" } as Record<string, unknown> };
   const fetcher: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
@@ -91,19 +93,35 @@ export function fixture(overrides: NodeJS.ProcessEnv = {}) {
       if (url.pathname.startsWith("/api/agents/")) return Response.json({ id: "review-agent", workspace_id: "review-ws" });
       if (url.pathname === "/api/issues/search") return Response.json({ issues });
       if (url.pathname === "/api/issues") {
+        if (state.issueError) return new Response(null, { status: state.issueError });
         const issue = { ...body, id: "issue-" + issues.length, workspace_id: headers.get("x-workspace-id") };
         issues.push(issue);
         if (state.loseIssue) { state.loseIssue = false; throw new Error("lost"); }
         return Response.json(issue);
       }
+      if (url.pathname.endsWith("/task-runs")) {
+        const issue = issues.find(x => x.id === url.pathname.split("/").at(-2));
+        const run = { issue_id: issue.id, workspace_id: issue.workspace_id, agent_id: issue.assignee_id, status: state.runStatus, delivered_comment_ids: [] };
+        const runs = comments.filter(x => x.issue_id === issue.id && x.author_type === "member")
+          .map(x => ({ ...run, id: "run-" + x.id, trigger_comment_id: x.id }));
+        return Response.json([{ ...run, id: "first" }, ...state.hideRuns ? [] : runs]);
+      }
       if (url.pathname.endsWith("/comments")) {
+        const issue_id = url.pathname.split("/").at(-2);
         if (init?.method === "POST") {
-          comments.push({ ...body, id: "comment-1" });
+          if (state.commentError) return new Response(null, { status: state.commentError });
+          comments.push({ ...body, id: "comment-" + comments.length, issue_id, author_type: "member" });
+          if (state.loseComment) { state.loseComment = false; throw new Error("lost"); }
           return Response.json(comments.at(-1));
         }
-        return Response.json(comments);
+        return Response.json(comments.filter(x => x.issue_id === issue_id));
       }
       const issue = issues.find(x => url.pathname.endsWith("/" + x.id));
+      if (issue && init?.method === "PUT") {
+        updates.push({ id: issue.id, workspace: headers.get("x-workspace-id"), ...body });
+        if (state.updateError) return new Response(env.CHIEF_CALLBACK_TOKEN, { status: state.updateError });
+        issue.status = body.status;
+      }
       if (issue) return Response.json(issue);
     }
     throw new Error("unexpected: " + url.pathname);
@@ -123,5 +141,5 @@ export function fixture(overrides: NodeJS.ProcessEnv = {}) {
   const current = (id: string, revision: number, issueId: string, token = env.CHIEF_CALLBACK_TOKEN, override = {}) =>
     chiefCallback(new Request("https://relay.test/api/multica/chief?" + new URLSearchParams({ id, revision: String(revision), issueId }),
       { headers: { authorization: "Bearer " + token } }), { ...cfg, ...override }, fetcher);
-  return { cfg, queue, dedup, kv, slack, posts, issues, comments, state, items, ledger, admit, consume, report, current, click, fetcher };
+  return { cfg, queue, dedup, kv, slack, posts, issues, comments, updates, state, items, ledger, admit, consume, report, current, click, fetcher };
 }

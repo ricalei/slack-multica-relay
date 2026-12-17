@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import type { RelayConfig } from "./config.js";
 import { digest, threadKey, STATE_TTL_SECONDS } from "./thread-router.js";
 import { UpstashThreadStore, type ThreadStore } from "./thread-store.js";
-import { hasSecret } from "./secret-scan.js";
+import { ApiError, createComment, createIssue, findComment, findIssue, getIssue, isActiveRun, listIssueRuns, updateIssueStatus } from "./multica-api.js";
+import { assertSafe, hasSecret } from "./secret-scan.js";
 import { compareTimestamp } from "./cancellation.js";
 
 export type Tier = "auto" | "semi" | "manual" | "fyi";
@@ -52,11 +53,14 @@ export interface LedgerItem extends Source {
   operationId: string;
   ownerMessage?: { channel: string; stamp: string };
   creating?: boolean;
+  deliveredRevision?: number;
+  commentingRevision?: number;
+  pendingCommentHash?: string;
+  eyesRevision?: number;
   resultHash?: string;
   posting?: string;
   postedDetail?: string;
   replies?: string[];
-  previousDraft?: string;
 }
 export const idPattern = /^[a-f0-9]{64}$/u;
 export const tsPattern = /^\d+\.\d{1,6}$/u;
@@ -279,12 +283,118 @@ export function applyAction(item: LedgerItem, action: OwnerAction, operationId: 
     return;
   }
   if (note) item.notes.push(note);
+  // Owner actions can also transfer a Router card directly, without a not_review callback.
+  if (item.executor === "review") item.multicaIssueId = undefined;
   item.executor = "chief";
   item.tier = item.manualOnly ? "manual" : "semi";
   item.status = "open";
-  item.previousDraft = item.draftReply;
-  item.multicaIssueId = item.details = item.draftReply = undefined;
+  item.details = item.draftReply = undefined;
+  item.commentingRevision = item.pendingCommentHash = undefined;
   item.creating = false;
+}
+
+function chiefContent(marker: string, payload: object, c: RelayConfig) {
+  const content = marker + "\n" + JSON.stringify(payload)
+    .replaceAll("<", "\\u003c").replaceAll(">", "\\u003e").replaceAll("@", "\\u0040");
+  assertSafe(content, c);
+  return content;
+}
+
+export async function getChiefIssue(c: RelayConfig, issueId: string, fetchImpl: typeof fetch) {
+  const issue = await getIssue(c.chief!, issueId, fetchImpl);
+  if (issue.workspace_id !== c.chief!.multicaWorkspaceId) throw new Error("invalid_issue_scope");
+  return issue;
+}
+
+export async function closeChiefIssue(c: RelayConfig, item: LedgerItem, fetchImpl: typeof fetch) {
+  if (!finished(item) || item.executor !== "chief" || !item.multicaIssueId) return;
+  try {
+    const issue = await getChiefIssue(c, item.multicaIssueId, fetchImpl);
+    if (issue.status !== "done") await updateIssueStatus(c.chief!, issue.id, "done", fetchImpl);
+  } catch {
+    console.warn("chief_close_failed");
+  }
+}
+
+const issueMarker = (ledger: ChiefLedger, id: string) => "<!-- chief:" + digest([ledger.prefix, id].join(":")) + " -->";
+
+// A new action can overtake recovery of the first POST, including one from before the marker migration.
+export async function recoverChiefIssue(c: RelayConfig, ledger: ChiefLedger, item: LedgerItem, fetchImpl: typeof fetch) {
+  if (item.multicaIssueId) return;
+  let issue = await findIssue(c.chief!, issueMarker(ledger, item.id), fetchImpl);
+  if (!issue && item.creating) {
+    const legacy = "<!-- chief:" + digest([ledger.prefix, item.id, item.revision].join(":")) + " -->";
+    issue = await findIssue(c.chief!, legacy, fetchImpl);
+    if (!issue) throw new Error("ambiguous_issue_create");
+  }
+  if (!issue) return;
+  const original = JSON.parse(issue.description!.split("\n")[1]);
+  if (original.id !== item.id || !Number.isSafeInteger(original.revision) || original.revision < 1 ||
+      original.revision > item.revision || issue.workspace_id !== c.chief!.multicaWorkspaceId)
+    throw new Error("invalid_issue_scope");
+  item.multicaIssueId = issue.id;
+  item.deliveredRevision = original.revision;
+  item.creating = false;
+}
+
+export async function deliverChiefRound(c: RelayConfig, ledger: ChiefLedger, item: LedgerItem, fetchImpl: typeof fetch,
+  payload?: object) {
+  const target = c.chief!;
+  const { id, revision } = item;
+  if (!item.multicaIssueId) {
+    if (!payload) throw new Error("invalid_thread_state");
+    const marker = issueMarker(ledger, id);
+    const description = chiefContent(marker, payload, c);
+    item.creating = true;
+    await ledger.save(item);
+    try {
+      const issue = await createIssue(target, "Personal Chief " + id.slice(0, 16), description, fetchImpl);
+      item.multicaIssueId = issue.id;
+    } catch (e) {
+      if (e instanceof ApiError && e.status >= 400 && e.status < 500) {
+        item.creating = false;
+        await ledger.save(item);
+      }
+      throw e;
+    }
+    item.creating = false;
+  } else if (item.deliveredRevision !== revision) {
+    const issueId = item.multicaIssueId;
+    await getChiefIssue(c, issueId, fetchImpl);
+    const marker = "<!-- chief-rev:" + digest([ledger.prefix, id, revision].join(":")) + " -->";
+    // An early callback may confirm the saved intent but must never issue a POST.
+    const content = payload && chiefContent(marker, payload, c);
+    let comment = await findComment(target, issueId, marker, fetchImpl, comment =>
+      comment.author_type === "member" && (!comment.issue_id || comment.issue_id === issueId) &&
+      comment.content.startsWith(marker + "\n"));
+    if (!comment) {
+      if (!content || item.commentingRevision === revision) throw new Error("ambiguous_comment_create");
+      item.commentingRevision = revision;
+      item.pendingCommentHash = digest(content);
+      await ledger.save(item);
+      try {
+        comment = await createComment(target, issueId, content, fetchImpl);
+      } catch (e) {
+        if (e instanceof ApiError && e.status >= 400 && e.status < 500) {
+          item.commentingRevision = item.pendingCommentHash = undefined;
+          await ledger.save(item);
+        }
+        throw e;
+      }
+    }
+    if (digest(comment.content) !== (content ? digest(content) : item.pendingCommentHash) || comment.author_type !== "member" ||
+        (comment.issue_id !== undefined && comment.issue_id !== issueId)) throw new Error("ambiguous_comment_create");
+    // A saved comment alone is not a run receipt. A retry looks up the same marker before checking again.
+    const runs = await listIssueRuns(target, issueId, fetchImpl);
+    if (!runs.some(run => isActiveRun(run) && run.agent_id === target.multicaAssigneeId && (run.trigger_comment_id === comment.id ||
+        (Array.isArray(run.coalesced_comment_ids) && run.coalesced_comment_ids.includes(comment.id)) ||
+        (Array.isArray(run.delivered_comment_ids) && run.delivered_comment_ids.includes(comment.id)))))
+      throw new Error("unconfirmed_comment_run");
+    item.commentingRevision = item.pendingCommentHash = undefined;
+  }
+  item.deliveredRevision = revision;
+  item.status = "running";
+  await ledger.save(item);
 }
 
 type OpenRow = Pick<LedgerItem, "id" | "entryType" | "summary" | "status" | "updatedAt" | "permalink">;

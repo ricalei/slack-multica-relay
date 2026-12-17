@@ -1,7 +1,8 @@
 import { hasSecret } from "./secret-scan.js";
 import { timingSafeEqual } from "node:crypto";
 import { loadRelayConfig } from "./config.js";
-import { ChiefLedger, applyResult, idPattern, tsPattern, type ChiefResult } from "./chief-ledger.js";
+import { ChiefLedger, applyResult, closeChiefIssue, deliverChiefRound, getChiefIssue,
+  idPattern, tsPattern, type ChiefResult } from "./chief-ledger.js";
 import { syncCard } from "./chief-dm.js";
 import { getIssue } from "./multica-api.js";
 import { digest } from "./thread-router.js";
@@ -69,9 +70,15 @@ export async function chiefCallback(request: Request, env: NodeJS.ProcessEnv = p
       const item = await ledger.get(id);
       if (!item) return reject(409);
       if (item.resultHash !== hash) {
-        if (item.status !== "running" || item.executor !== (review ? "review" : "chief") ||
-            item.multicaIssueId !== data.issueId || (!review && item.revision !== data.revision)) return reject(409);
-        await getIssue(review ? c : c.chief!, data.issueId, bounded);
+        if (item.executor !== (review ? "review" : "chief") || item.multicaIssueId !== data.issueId ||
+            (!review && item.revision !== data.revision)) return reject(409);
+        if (!review && item.status === "open" && item.commentingRevision === item.revision && item.pendingCommentHash) {
+          await deliverChiefRound(c, ledger, item, bounded);
+        } else {
+          if (item.status !== "running") return reject(409);
+          if (review) await getIssue(c, data.issueId, bounded);
+          else await getChiefIssue(c, data.issueId, bounded);
+        }
         applyResult(item, data, c);
         item.resultHash = hash;
         if (data.outcome === "not_review" && !item.blocked && item.entryType === "pr_review") {
@@ -81,12 +88,12 @@ export async function chiefCallback(request: Request, env: NodeJS.ProcessEnv = p
           item.revision++;
           item.tier = "semi";
           item.status = "open";
-          item.multicaIssueId = undefined;
+          item.multicaIssueId = undefined; // The previous mapping belongs to Router.
         }
         await ledger.save(item);
       }
       if (item.status === "open") await startChief(c, ledger, item, bounded);
-      await syncCard(c, ledger, item, bounded);
+      await Promise.all([syncCard(c, ledger, item, bounded), closeChiefIssue(c, item, bounded)]);
       return Response.json({ accepted: true, status: item.status, blocked: !!item.blocked });
     });
   } catch {

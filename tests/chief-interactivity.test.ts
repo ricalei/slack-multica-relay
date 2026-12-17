@@ -40,6 +40,7 @@ describe("Chief interactivity", () => {
     await f.consume(f.queue[0]);
     expect((await f.report({ id: f.item.id, issueId: "issue-0", revision: 1, summary: "old", tier: "semi" })).status).toBe(409);
     expect(f.items()[0].status).toBe(status);
+    expect(f.updates).toEqual([{ id: "issue-0", workspace: "personal", status: "done", suppress_run: true }]);
     expect(f.posts).toHaveLength(1);
     expect(f.issues).toHaveLength(1);
     expect(await f.ledger.listOpen()).toEqual([]);
@@ -56,9 +57,10 @@ describe("Chief interactivity", () => {
     expect(f.queue).toHaveLength(1);
     expect((await submit("改短一些")).status).toBe(200);
     await f.consume(); await f.consume();
-    expect(f.items()[0]).toMatchObject({ revision: 2, notes: ["改短一些"], status: "running", multicaIssueId: "issue-1" });
-    expect(f.issues).toHaveLength(2);
-    expect(f.issues[1].description).toContain("改短一些");
+    expect(f.items()[0]).toMatchObject({ revision: 2, notes: ["改短一些"], status: "running", multicaIssueId: "issue-0" });
+    expect(f.issues).toHaveLength(1);
+    expect(f.comments).toHaveLength(1);
+    expect(JSON.parse(f.comments[0].content.split("\n")[1])).toMatchObject({ note: "改短一些", revision: 2 });
     expect(f.posts).toHaveLength(1);
   });
   it("keeps manual restrictions across handoff and refreshes the card", async () => {
@@ -92,7 +94,8 @@ describe("Chief interactivity", () => {
     await f.consume(f.queue[0]); await f.consume();
     expect(f.items()).toMatchObject([{ revision: 2, notes: ["补充"] }]);
     expect(f.posts).toHaveLength(1);
-    expect(f.issues).toHaveLength(2);
+    expect(f.issues).toHaveLength(1);
+    expect(f.comments).toHaveLength(1);
   });
   it("threads an owner follow-up into the same ledger item", async () => {
     const f = await setup();
@@ -100,6 +103,44 @@ describe("Chief interactivity", () => {
     await f.consume(); await f.consume();
     expect(f.items()).toMatchObject([{ notes: ["补充"], revision: 2 }]);
     expect(f.posts).toHaveLength(1);
-    expect(f.issues).toHaveLength(2);
+    expect(f.issues).toHaveLength(1);
+    expect(f.comments).toHaveLength(1);
+  });
+});
+
+describe("Chief issue lifecycle", () => {
+  it.each(["done", "dismiss", "fyi"])("keeps the card usable if closing on %s fails", async action => {
+    const f = await setup();
+    const logger = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      f.state.updateError = 503;
+      if (action === "fyi") {
+        expect((await f.report({ id: f.item.id, revision: 1, issueId: "issue-0", tier: "fyi", summary: "ok" })).status).toBe(200);
+      } else {
+        await f.click(f.button(action));
+        expect((await f.consume()).status).toBe(200);
+      }
+      expect(f.updates).toEqual([{ id: "issue-0", workspace: "personal", status: "done", suppress_run: true }]);
+      expect(logger.mock.calls).toEqual([["chief_close_failed"]]);
+      expect(f.slack.at(-1)).toMatchObject({ method: "chat.update", ts: f.item.dmMessageTs });
+      expect(await f.ledger.listOpen()).toEqual([]);
+    } finally { logger.mockRestore(); }
+  });
+
+  it.each(["semi", "manual", "fyi"])("closes only a terminal Chief result for %s", async tier => {
+    const f = await setup();
+    const data = { id: f.item.id, revision: 1, issueId: "issue-0", tier, summary: "ok" };
+    for (let i = 0; i < 2; i++) expect((await f.report(data)).status).toBe(200);
+    expect(f.updates).toEqual(tier === "fyi" ? [{ id: "issue-0", workspace: "personal", status: "done", suppress_run: true }] : []);
+    await f.admit({ ...dm, thread_ts: f.item.dmMessageTs, ts: "502.001" }, auth); await f.consume();
+    expect(f.comments).toHaveLength(tier === "fyi" ? 0 : 1);
+  });
+
+  it("never closes a reassigned issue", async () => {
+    const f = await setup();
+    f.issues[0].assignee_id = "other";
+    await f.click(f.button("done")); await f.consume();
+    expect(f.updates).toEqual([]);
+    expect(f.items()[0].status).toBe("done");
   });
 });
