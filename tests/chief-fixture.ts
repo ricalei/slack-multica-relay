@@ -41,7 +41,7 @@ export function fixture(overrides: NodeJS.ProcessEnv = {}) {
   const dedup: (string | null)[] = [];
   const kv = new Map<string, string>();
   const state = { bot: "UBUG", dmUser: "U1", member: true, loseIssue: false, issueError: 0,
-    runStatus: "queued", hideRuns: false, loseComment: false, commentError: 0, updateError: 0, loseCard: false, reactionFailure: "",
+    runStatus: "queued", firstStatus: "", hideRuns: false, loseComment: false, commentError: 0, updateError: 0, loseCard: false, reactionFailure: "",
     original: { ...mention, text: "私聊消息", thread_ts: "90.001" } as Record<string, unknown> };
   const fetcher: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
@@ -87,9 +87,13 @@ export function fixture(overrides: NodeJS.ProcessEnv = {}) {
         if (state.reactionFailure === "transport") throw new Error(env.CHIEF_CALLBACK_TOKEN);
         return Response.json({ ok: false, error: state.reactionFailure });
       }
-      if (["chat.update", "views.open", "reactions.add"].includes(method!)) return Response.json({ ok: true });
+      if (["chat.update", "views.open", "reactions.add", "assistant.threads.setStatus"].includes(method!)) return Response.json({ ok: true });
     }
-    if (url.host === "multica.test") {
+    if (url.host === "hooks.slack.com") {
+      slack.push({ method: "ephemeral", ...body });
+      return new Response("ok");
+    }
+    if (url.host === "multica.test" || url.host === "multica.devops.moego.dev") {
       if (url.pathname.startsWith("/api/agents/")) return Response.json({ id: "review-agent", workspace_id: "review-ws" });
       if (url.pathname === "/api/issues/search") return Response.json({ issues });
       if (url.pathname === "/api/issues") {
@@ -101,10 +105,11 @@ export function fixture(overrides: NodeJS.ProcessEnv = {}) {
       }
       if (url.pathname.endsWith("/task-runs")) {
         const issue = issues.find(x => x.id === url.pathname.split("/").at(-2));
-        const run = { issue_id: issue.id, workspace_id: issue.workspace_id, agent_id: issue.assignee_id, status: state.runStatus, delivered_comment_ids: [] };
+        const run = { issue_id: issue.id, workspace_id: issue.workspace_id, agent_id: issue.assignee_id, status: state.runStatus,
+          started_at: new Date(Date.now() - 65000).toISOString(), delivered_comment_ids: [] };
         const runs = comments.filter(x => x.issue_id === issue.id && x.author_type === "member")
           .map(x => ({ ...run, id: "run-" + x.id, trigger_comment_id: x.id }));
-        return Response.json([{ ...run, id: "first" }, ...state.hideRuns ? [] : runs]);
+        return Response.json([{ ...run, status: state.firstStatus || run.status, id: "first" }, ...state.hideRuns ? [] : runs]);
       }
       if (url.pathname.endsWith("/comments")) {
         const issue_id = url.pathname.split("/").at(-2);

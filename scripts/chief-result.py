@@ -86,8 +86,28 @@ def current_query(report):
     return urlencode(current_identity(report))
 
 
+def progress_report(report):
+    status = report.pop("status", None)
+    if "loadingMessages" in report and not report["loadingMessages"]:
+        raise ValueError("invalid rotation")
+    messages = report.pop("loadingMessages", [])
+
+    def valid(text):
+        return (isinstance(text, str) and text.strip() and len(text.encode("utf-16-le")) <= 240
+                and not re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", text))
+
+    if (report.pop("kind", "progress") != "progress" or not valid(status)
+            or not isinstance(messages, list) or len(messages) > 10 or not all(map(valid, messages))
+            or set(report) not in ({"id", "revision", "issueId"}, {"issue", "comments"})):
+        raise ValueError("invalid progress")
+    data = dict(current_identity(report), kind="progress", status=status)
+    if messages:
+        data["loadingMessages"] = messages
+    return data
+
+
 def send(mode, stream, env):
-    if mode not in ("chief", "review", "open", "current"):
+    if mode not in ("chief", "review", "open", "current", "progress"):
         raise ChiefError("reason=invalid_operation")
     try:
         url = urlsplit(env["CHIEF_RESULT_URL"])
@@ -105,6 +125,8 @@ def send(mode, stream, env):
             if mode == "current":
                 path += "?" + current_query(report)
             else:
+                if mode == "progress":
+                    report = progress_report(report)
                 data = json.dumps(report, ensure_ascii=False).encode()
         except (ValueError, RecursionError):
             raise ChiefError("reason=invalid_payload") from None
@@ -122,6 +144,8 @@ def send(mode, stream, env):
         response = client.getresponse()
         if response.status != 200:
             # Never follow redirects or echo error bodies.
+            if mode == "progress" and response.status == 409 and response.getheader("x-chief-delivery") == "pending":
+                raise ChiefError("reason=delivery_pending")
             raise ChiefError(f"status={response.status:d}")
         try:
             result = json_object(response.read())
@@ -137,6 +161,8 @@ def send(mode, stream, env):
             return {"current": True}
         if result.get("accepted") is not True:
             raise ChiefError("reason=unconfirmed_delivery")
+        if mode == "progress" and (result.get("status") != "running" or result.get("blocked") is not False):
+            raise ChiefError("reason=invalid_response")
         if "status" not in result or "blocked" not in result:
             raise ChiefError("reason=invalid_response")
         return {"accepted": True, "status": result["status"], "blocked": result["blocked"]}
@@ -148,7 +174,7 @@ def main():
     try:
         if len(sys.argv) != 2:
             raise ChiefError("reason=invalid_operation")
-        if sys.argv[1] == "current" and hasattr(sys.stdin, "reconfigure"):
+        if sys.argv[1] in ("current", "progress") and hasattr(sys.stdin, "reconfigure"):
             # Reject malformed pipe bytes even in fields that won't be sent to Relay.
             sys.stdin.reconfigure(encoding="utf-8", errors="strict")
         print(json.dumps(send(sys.argv[1], sys.stdin, os.environ), ensure_ascii=False))

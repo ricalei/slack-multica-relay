@@ -2,7 +2,7 @@ import { createHmac } from "node:crypto";
 import type { RelayConfig } from "./config.js";
 import { ChiefLedger, applyAction, chiefTarget, finished, idPattern, messageContext, newItem, tsPattern, unsafeOwnerText,
   closeChiefIssue, deliverChiefRound, recoverChiefIssue, type LedgerItem, type OwnerAction, type Source } from "./chief-ledger.js";
-import { openOwnerDm, recoverParent, syncCard } from "./chief-dm.js";
+import { openOwnerDm, recoverParent, setThreadStatus, showThreadStatus, syncCard } from "./chief-dm.js";
 import { enqueue } from "./queue.js";
 import { addSlackEyes } from "./reaction.js";
 import { isBotReportMessage, isBotMessageAdmitted, extractBotIdentity, hasGitHubPrUrl, isSupportedMessage, isUserId, findTargetMention, isCancelCommand } from "./mentions.js";
@@ -64,7 +64,7 @@ function skipDm(reason: string) {
   return ignored();
 }
 
-function beforeDeadline(fetchImpl: typeof fetch, deadline: number): typeof fetch {
+export function beforeDeadline(fetchImpl: typeof fetch, deadline: number): typeof fetch {
   return (url, init = {}) => {
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new DOMException("deadline", "TimeoutError");
@@ -228,6 +228,7 @@ async function deliver(c: RelayConfig, ledger: ChiefLedger, item: LedgerItem, fe
   dispatch?: Dispatch, round: Round = {}) {
   const { trigger } = round;
   let result: ThreadRouteResult = { action: "duplicate", issueId: item.multicaIssueId };
+  const starting = item.status === "open" || !item.dmMessageTs;
   try {
     if (item.status === "open" && item.executor === "review") {
       if (!dispatch) throw new Error("invalid_event");
@@ -255,6 +256,7 @@ async function deliver(c: RelayConfig, ledger: ChiefLedger, item: LedgerItem, fe
     item.eyesRevision = item.revision;
     await ledger.save(item);
   }
+  if (starting && item.status === "running") await showThreadStatus(c, item, fetchImpl);
   return result;
 }
 
@@ -309,11 +311,14 @@ export async function deliverReviewOrChief(event: Tagged, c: RelayConfig, fetchI
           const result = await dispatch();
           if (result.issueId) await ledger.setReviewContext(reviewKey, id);
           item.entryType = next.entryType;
+          item.executor = next.executor;
           item.multicaIssueId = result.issueId;
           await ledger.save(item);
           await syncCard(c, ledger, item, fetchImpl);
           return result;
         }
+        if (item.executor === "chief" && item.status === "running" && item.dmChannelId && item.dmMessageTs)
+          await setThreadStatus(c, item.dmChannelId, item.dmMessageTs, "", undefined, fetchImpl);
         next.dmMessageTs = item.dmMessageTs;
         next.dmChannelId = item.dmChannelId;
         next.posting = item.posting;
@@ -363,6 +368,7 @@ async function handleAction(c: RelayConfig, ledger: ChiefLedger, data: ActionJob
       if (data.note && hasSecret(data.note, c)) item.blocked = true;
       applyAction(item, data.action, operationId, data.note);
       await ledger.save(item);
+      if (finished(item) || item.blocked) await showThreadStatus(c, item, fetchImpl);
     }
     const [result] = await Promise.all([deliver(c, ledger, item, fetchImpl, undefined, { note: data.note }),
       closeChiefIssue(c, item, fetchImpl)]);
@@ -415,6 +421,7 @@ async function runPersonal(data: Record<string, unknown>, c: RelayConfig, fetchI
           if (context.attachments) item.attachments = [...context.attachments, ...item.attachments ?? []].slice(0, 5);
           applyAction(item, "revise", id, note);
           await ledger.save(item);
+          if (item.blocked) await showThreadStatus(c, item, fetchImpl);
         }
         return Response.json(await deliver(c, ledger, item, fetchImpl, undefined,
           { note, files: incoming, attachments: context.attachments,

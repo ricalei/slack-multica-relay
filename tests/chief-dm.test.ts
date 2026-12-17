@@ -3,7 +3,7 @@ import { auth, dm, env, fixture, mention, pr } from "./chief-fixture.js";
 import { deliverReviewOrChief } from "../src/chief.js";
 import { loadRelayConfig } from "../src/config.js";
 import { applyResult, newItem } from "../src/chief-ledger.js";
-import { card } from "../src/chief-dm.js";
+import { card, formatDetailMrkdwn, setThreadStatus, splitDetail } from "../src/chief-dm.js";
 vi.mock("@upstash/qstash", () => ({ Receiver: class { verify = async () => true; } }));
 
 describe("Chief DM cards", () => {
@@ -216,7 +216,7 @@ describe("ledger, callbacks and DM delivery", () => {
     expect(f.posts).toHaveLength(2);
     expect(f.posts[0].thread_ts).toBeUndefined();
     expect(f.posts[1]).toMatchObject({ channel: "D1", thread_ts: item.dmMessageTs });
-    expect(f.posts[1].blocks[0].text).toMatchObject({ type: "plain_text", text: expect.stringContaining("请查收") });
+    expect(f.posts[1].blocks[0].text).toMatchObject({ type: "mrkdwn", verbatim: true, text: expect.stringContaining("&lt;!channel&gt; 请查收") });
     expect(f.slack.filter(x => x.method === "chat.update").every(x => x.channel === "D1" && x.ts === item.dmMessageTs)).toBe(true);
     expect(f.items()[0]).toMatchObject({ status: "awaiting_approval", tier: "semi" });
     expect(await (await f.report()).json()).toMatchObject({ items: [{ id: item.id, status: "awaiting_approval" }] });
@@ -318,5 +318,146 @@ describe("ledger, callbacks and DM delivery", () => {
     expect((await f.report(data)).status).toBe(200);
     expect(f.posts).toHaveLength(2);
     expect(await f.ledger.listOpen()).toEqual([]);
+  });
+});
+
+describe("Chief thread status", () => {
+  const method = "assistant.threads.setStatus";
+  it("bounds rotation, clears explicitly, and never logs the Slack response, thrown error or a credential", async () => {
+    const f = fixture(), c = loadRelayConfig(f.cfg);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await setThreadStatus(c, "D1", "1.001", "正在分析", Array(12).fill("猫🐱".repeat(90)), f.fetcher);
+      expect(f.slack[0]).toMatchObject({ method, channel_id: "D1", thread_ts: "1.001", status: "正在分析" });
+      expect(f.slack[0].loading_messages).toHaveLength(10);
+      expect(f.slack[0].loading_messages[0].length).toBeLessThanOrEqual(120);
+      await setThreadStatus(c, "D1", "1.001", "", undefined, f.fetcher);
+      expect(f.slack[1]).toEqual({ method, channel_id: "D1", thread_ts: "1.001", status: "" });
+      await setThreadStatus(c, "D1", "1.001", "ok", [env.CHIEF_CALLBACK_TOKEN], f.fetcher);
+      await setThreadStatus(c, "D1", "1.001", "ok", [], async () =>
+        Response.json({ ok: false, error: "missing_scope", detail: env.CHIEF_CALLBACK_TOKEN }));
+      await setThreadStatus(c, "D1", "1.001", "ok", [], async () => { throw new Error(env.CHIEF_CALLBACK_TOKEN); });
+      expect(warn.mock.calls).toEqual(Array(3).fill(["chief_thread_status_failed"]));
+      expect(f.slack).toHaveLength(2);
+    } finally { warn.mockRestore(); }
+  });
+
+  it("refreshes one running card without changing the business receipt, then clears on completion", async () => {
+    const f = fixture({ MULTICA_API_BASE_URL: "https://multica.devops.moego.dev" });
+    await f.admit(dm, auth); await f.consume();
+    const item = f.items()[0];
+    expect(f.slack.at(-1)).toMatchObject({ method, thread_ts: item.dmMessageTs, loading_messages: expect.any(Array) });
+    const link = "<https://multica.devops.moego.dev/rica/issues/issue-0|📋 查看实时日志>";
+    expect(JSON.stringify(f.posts[0])).toContain(link);
+    expect(JSON.stringify(f.posts[0])).toContain("chief_item_status");
+    expect(JSON.stringify(card(item, loadRelayConfig(env)))).not.toContain("查看实时日志");
+    expect(JSON.stringify(card({ ...item, multicaIssueId: "../evil" }, loadRelayConfig(f.cfg)))).not.toContain("查看实时日志");
+    const identity = { id: item.id, issueId: item.multicaIssueId, revision: 1 };
+    const progress = { ...identity, kind: "progress", status: "正在跑单测", loadingMessages: ["编译", "检查"] };
+    expect(await (await f.report(progress)).json()).toEqual({ accepted: true, status: "running", blocked: false });
+    const { progressStage, progressAt, ...rest } = f.items()[0];
+    expect(rest).toEqual(item);
+    expect(progressStage).toBe(progress.status);
+    expect(f.slack.at(-1)).toMatchObject({ method, status: progress.status, loading_messages: progress.loadingMessages });
+    const clock = new Date(Date.parse(progressAt!) + 8 * 3600000).toISOString().slice(11, 16);
+    expect(f.slack.filter(s => s.method === "chat.update").at(-1).blocks[0].text.text).toContain(progress.status + " · " + clock);
+    expect(f.posts).toHaveLength(1);
+    expect((await f.report({ ...identity, tier: "semi", summary: "完成" })).status).toBe(200);
+    expect(f.items()[0].progressAt).toBeUndefined();
+    expect(f.items()[0].progressStage).toBeUndefined();
+    expect(f.slack.filter(s => s.method === method).at(-1).status).toBe("");
+    expect(JSON.stringify(card(f.items()[0]))).not.toContain("chief_item_status");
+    expect((await f.report(progress)).status).toBe(409);
+    await f.admit({ ...dm, ts: "502.001", thread_ts: item.dmMessageTs, text: "继续" }, auth); await f.consume();
+    expect(f.slack.at(-1)).toMatchObject({ method, loading_messages: expect.any(Array) });
+    expect((await f.report(progress)).status).toBe(409);
+  });
+
+  it("distinguishes an unacknowledged initial creation from a stale round and rechecks assignment on every stage", async () => {
+    const f = fixture();
+    f.state.loseIssue = true;
+    await f.admit(dm, auth); await f.consume();
+    const stage = { kind: "progress", id: f.items()[0].id, revision: 1, issueId: "issue-0", status: "检查" };
+    const pending = await f.report(stage);
+    expect(pending.status).toBe(409);
+    expect(pending.headers.get("x-chief-delivery")).toBe("pending");
+    expect((await f.report({ ...stage, revision: 2 })).headers.get("x-chief-delivery")).toBeNull();
+    expect(f.items()[0].progressAt).toBeUndefined();
+    await f.consume();
+    expect((await f.report(stage)).status).toBe(200);
+    f.issues[0].assignee_id = "other";
+    const before = JSON.stringify([f.slack, [...f.kv]]);
+    expect((await f.report({ ...stage, status: "已转派" })).status).toBe(409);
+    expect(JSON.stringify([f.slack, [...f.kv]])).toBe(before);
+  });
+  it("rejects wrong identities, review tokens, unsafe or oversized stages before Slack or ledger writes", async () => {
+    const f = fixture();
+    await f.admit(dm, auth); await f.consume();
+    const stage = { kind: "progress", id: f.items()[0].id, revision: 1, issueId: "issue-0", status: "检查" };
+    const before = JSON.stringify([f.slack, [...f.kv]]);
+    expect((await f.report(stage, "bad")).status).toBe(401);
+    expect((await f.report(stage, env.CHIEF_REVIEW_CALLBACK_TOKEN)).status).toBe(403);
+    for (const override of [{ revision: 2 }, { issueId: "other" }, { id: "d".repeat(64) }])
+      expect((await f.report({ ...stage, ...override })).status).toBe(409);
+    for (const override of [{ status: "" }, { status: "ok\nnext" }, { status: "x".repeat(121) }, { status: env.CHIEF_CALLBACK_TOKEN },
+      { status: "token: *REDACTED*" }, { revision: "1" }, { loadingMessages: [] }, { loadingMessages: [null] },
+      { loadingMessages: [env.CHIEF_REVIEW_CALLBACK_TOKEN] }, { loadingMessages: Array(11).fill("a") }, { loadingMessages: ["x".repeat(121)] }])
+      expect((await f.report({ ...stage, ...override })).status).toBe(400);
+    expect(JSON.stringify([f.slack, [...f.kv]])).toBe(before);
+  });
+});
+
+describe("Chief rich detail", () => {
+  const c = loadRelayConfig(env);
+  it("formats headings, lists and allowlisted links without parsing code or accepting manual Slack syntax", () => {
+    const links = ["github.com/MoeGolibrary/web/pull/768", "github.com/ricalei/repo", "multica.devops.moego.dev/rica/issues/1",
+      "sentry.io/1", "moego.sentry.io/issues/1", "m.slack.com/archives/C1/p123", "m.atlassian.net/browse/ABC-1", "app.datadoghq.com/logs"];
+    const output = formatDetailMrkdwn("## 结论\n### 验证\n- **已完成** `**code**` & <@U1> <!here> <!subteam^S1>\n" +
+      "[查看](https://" + links[0] + ")\n" + links.map(x => "https://" + x).join("。") +
+      "\n```\n- **原文** https://sentry.io/abc\n```\n<https://sentry.io/foo|钓鱼>", c)!;
+    expect(output).toContain("*结论*\n*验证*\n• *已完成* `**code**` &amp; &lt;@U1&gt; &lt;!here&gt; &lt;!subteam^S1&gt;");
+    for (const link of links) expect(output).toContain("<https://" + link + "|");
+    expect(output).toContain("<https://" + links[0] + "|查看>");
+    expect(output).toContain("\n- **原文** https://sentry.io/abc\n");
+    expect(output).toContain("&lt;https://sentry.io/foo|钓鱼&gt;");
+  });
+  it("does not activate lookalikes, untrusted paths, credentials, injected labels or signed URLs", () => {
+    for (const url of ["github.com/other/repo", "github.com/ricalei/../evil", "sentry.io.evil.test", "m.slack.com/api",
+      "evil.test/?next=https://sentry.io", "user@sentry.io", "sentry.io:444/test", "sentry.io/a?sig=z", "m.slack.com/archives/D1/p123",
+      "sentry.io/a?a=1&token=x", "sentry.io/?%61uth=x", "sentry.io/?X-Amz-Signature=x", "m.atlassian.net/#auth=x"]) {
+      expect(formatDetailMrkdwn("https://" + url + " [点此](https://" + url + ")", c)).not.toContain("<");
+    }
+    expect(formatDetailMrkdwn("[a|b](https://sentry.io)", c)).not.toContain("|a|b>");
+  });
+  it("rejects links in rotation and removes signed targets before persisting or posting any result", async () => {
+    const f = fixture();
+    await f.admit(dm, auth); await f.consume();
+    const ref = { id: f.items()[0].id, revision: 1, issueId: "issue-0" };
+    const url = "https://sentry.io/path?a=1&X-Amz-Signature=private-sig";
+    const encoded = "https://sentry.io/path?%61uth=private-auth";
+    for (const patch of [{ status: url }, { loadingMessages: [encoded] }, { status: "https://github.com" }])
+      expect((await f.report({ kind: "progress", ...ref, status: "检查", ...patch })).status).toBe(400);
+    expect((await f.report({ ...ref, tier: "semi", summary: "查看 " + url,
+      details: "核对 [日志](" + encoded + ")", draftReply: url })).status).toBe(200);
+    expect(JSON.stringify([f.slack, [...f.kv]])).not.toMatch(/private-(sig|auth)/u);
+    expect(f.posts[1].blocks[0].text.text).toContain("日志");
+  });
+  it("blocks disguised credentials before storing a result", async () => {
+    const f = fixture();
+    await f.admit(dm, auth); await f.consume();
+    const report = { id: f.items()[0].id, revision: 1, issueId: "issue-0", summary: "ok", tier: "semi",
+      details: "token: [REDACTED](https://sentry.io)" };
+    expect(await (await f.report(report)).json()).toMatchObject({ blocked: true });
+    expect(JSON.stringify([f.slack, [...f.kv]])).not.toContain("REDACTED");
+  });
+  it("keeps links, code and surrogate pairs intact across section boundaries", () => {
+    const link = "<https://github.com/ricalei/r/pull/1|PR #1>", code = "```\nhello\n```";
+    const text = "🐱".repeat(1395) + link + "\n" + "x".repeat(2794) + code;
+    const parts = splitDetail(text);
+    expect(parts.join("")).toBe(text);
+    for (const token of [link, code]) expect(parts.some(p => p.includes(token))).toBe(true);
+    expect(parts.every(p => p.length <= 2800 && !/[\uD800-\uDBFF]$/u.test(p))).toBe(true);
+    const long = splitDetail("```" + "x".repeat(6400) + "```");
+    expect(long.every(p => p.length <= 2800 && p.startsWith("```") && p.endsWith("```"))).toBe(true);
   });
 });

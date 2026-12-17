@@ -38,6 +38,33 @@ class ChiefResultTest(unittest.TestCase):
             self.assertEqual(args[:2], ("POST", "/api/multica/chief"))
             self.assertEqual(args[3]["Authorization"], "Bearer " + mode)
 
+    def test_progress_posts_only_stage_and_verified_identity(self):
+        expected = {"accepted": True, "status": "running", "blocked": False}
+        self.response.read.return_value = json.dumps(expected).encode()
+        marker = "<!-- chief-rev:" + "2" * 64 + " -->\n"
+        comment = {"author_type": "member", "content": marker + json.dumps(dict(PAYLOAD, revision=5))}
+        for source, rev in [(DIRECT, 3), ({"issue": ISSUE, "comments": [comment]}, 5)]:
+            fields = {"status": "正在检查", "loadingMessages": ["构建", "跑测试"]}
+            result = client.send("progress", io.StringIO(json.dumps({**source, **fields})), self.env)
+            self.assertEqual(result, expected)
+            args = self.connect.return_value.request.call_args.args
+            self.assertEqual(args[:2], ("POST", "/api/multica/chief"))
+            self.assertEqual(json.loads(args[2]), dict(DIRECT, **fields, kind="progress", revision=rev))
+            self.assertEqual(args[3]["Authorization"], "Bearer chief")
+
+    def test_progress_rejects_mixed_sources_invalid_messages_and_untrusted_response(self):
+        data = dict(DIRECT, status="检查")
+        for change in [{"issue": ISSUE, "comments": []}, {"status": ""}, {"status": "x" * 121},
+                       {"loadingMessages": []}, {"loadingMessages": [None]}, {"loadingMessages": ["a"] * 11}]:
+            self.run_cli({**data, **change}, "reason=invalid_payload", ("progress",))
+        self.connect.assert_not_called()
+        self.response.read.return_value = b'{"accepted":true,"status":"private","blocked":false}'
+        self.run_cli(data, "reason=invalid_response", ("progress",))
+        self.response.status = 409
+        self.run_cli(data, "status=409", ("progress",))
+        self.response.getheader.return_value = "pending"
+        self.run_cli(data, "reason=delivery_pending", ("progress",))
+
     def test_open(self):
         self.response.read.return_value = b'{"items":[]}'
         self.assertEqual(client.send("open", None, self.env), [])

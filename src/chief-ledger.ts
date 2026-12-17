@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { RelayConfig } from "./config.js";
 import { digest, threadKey, STATE_TTL_SECONDS } from "./thread-router.js";
 import { UpstashThreadStore, type ThreadStore } from "./thread-store.js";
-import { ApiError, createComment, createIssue, findComment, findIssue, getIssue, isActiveRun, listIssueRuns, updateIssueStatus } from "./multica-api.js";
+import { ApiError, createComment, createIssue, findComment, findIssue, getIssue, isActiveRun, listIssueRuns, updateIssueStatus, type IssueRun } from "./multica-api.js";
 import { assertSafe, hasSecret } from "./secret-scan.js";
 import { compareTimestamp } from "./cancellation.js";
 
@@ -32,19 +32,18 @@ export interface Source {
   manualOnly: boolean;
   blocked?: boolean;
 }
-export interface LedgerItem extends Source {
+export interface LedgerItem extends Source, Pick<ChiefResult, "summary" | "draftReply" | "details"> {
   id: string;
   attachmentBlocked?: boolean;
   permalink: string;
   prUrls?: string[];
   tier: Tier;
   status: Status;
+  progressStage?: string;
+  progressAt?: string;
   dmChannelId?: string;
   dmMessageTs?: string;
   multicaIssueId?: string;
-  summary: string;
-  draftReply?: string;
-  details?: string;
   notes: string[];
   createdAt: string;
   updatedAt: string;
@@ -54,6 +53,7 @@ export interface LedgerItem extends Source {
   ownerMessage?: { channel: string; stamp: string };
   creating?: boolean;
   deliveredRevision?: number;
+  deliveredCommentId?: string;
   commentingRevision?: number;
   pendingCommentHash?: string;
   eyesRevision?: number;
@@ -151,7 +151,7 @@ export function blockSecret(item: LedgerItem): void {
   item.prUrls = [];
   item.files = item.attachments = undefined;
   item.summary = "检测到疑似凭据，内容已拦截。请手动处理。";
-  item.draftReply = item.details = undefined;
+  item.draftReply = item.details = item.progressStage = item.progressAt = undefined;
 }
 
 const prUrl = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9][0-9]*$/u;
@@ -242,6 +242,7 @@ export interface ChiefResult {
 // Callback payloads never choose a Slack target, an executor or an arbitrary state.
 export function applyResult(item: LedgerItem, result: ChiefResult, c?: RelayConfig): void {
   if (finished(item) || item.status !== "running") throw new Error("stale_result");
+  item.progressStage = item.progressAt = undefined;
   if (cardSummary(result.summary, c) === undefined || [result.draftReply, result.details].some(s => s && hasSecret(s, c))) {
     blockSecret(item);
     return;
@@ -272,7 +273,7 @@ export function applyAction(item: LedgerItem, action: OwnerAction, operationId: 
   item.operationId = operationId;
   item.ownerMessage = undefined;
   item.revision++;
-  item.resultHash = undefined;
+  item.progressStage = item.progressAt = item.resultHash = item.deliveredCommentId = undefined;
   if (item.posting?.startsWith("detail_")) item.posting = undefined;
   if (action === "done" || action === "dismiss") {
     item.status = action === "done" ? "done" : "dismissed";
@@ -337,6 +338,8 @@ export async function recoverChiefIssue(c: RelayConfig, ledger: ChiefLedger, ite
   item.creating = false;
 }
 
+export const runHasComment = (run: IssueRun, id: string) => run.trigger_comment_id === id ||
+  [run.coalesced_comment_ids, run.delivered_comment_ids].some(ids => Array.isArray(ids) && ids.includes(id));
 export async function deliverChiefRound(c: RelayConfig, ledger: ChiefLedger, item: LedgerItem, fetchImpl: typeof fetch,
   payload?: object) {
   const target = c.chief!;
@@ -386,10 +389,9 @@ export async function deliverChiefRound(c: RelayConfig, ledger: ChiefLedger, ite
         (comment.issue_id !== undefined && comment.issue_id !== issueId)) throw new Error("ambiguous_comment_create");
     // A saved comment alone is not a run receipt. A retry looks up the same marker before checking again.
     const runs = await listIssueRuns(target, issueId, fetchImpl);
-    if (!runs.some(run => isActiveRun(run) && run.agent_id === target.multicaAssigneeId && (run.trigger_comment_id === comment.id ||
-        (Array.isArray(run.coalesced_comment_ids) && run.coalesced_comment_ids.includes(comment.id)) ||
-        (Array.isArray(run.delivered_comment_ids) && run.delivered_comment_ids.includes(comment.id)))))
+    if (!runs.some(run => isActiveRun(run) && run.agent_id === target.multicaAssigneeId && runHasComment(run, comment.id)))
       throw new Error("unconfirmed_comment_run");
+    item.deliveredCommentId = comment.id;
     item.commentingRevision = item.pendingCommentHash = undefined;
   }
   item.deliveredRevision = revision;
@@ -408,10 +410,10 @@ export class ChiefLedger {
     return new ChiefLedger(new UpstashThreadStore(c.kvRestApiUrl, c.kvRestApiToken, fetchImpl), chiefTarget(c));
   }
 
-  async locked<T>(key: string, run: () => Promise<T>): Promise<T> {
+  async locked<T>(key: string, run: () => Promise<T>, ttlSeconds = 90): Promise<T> {
     const lock = this.prefix + "lock:" + key;
     const owner = randomUUID();
-    if (!await this.store.setIfAbsent(lock, owner, 90)) throw new Error("thread_lock_busy");
+    if (!await this.store.setIfAbsent(lock, owner, ttlSeconds)) throw new Error("thread_lock_busy");
     try { return await run(); }
     finally { await this.store.releaseIfOwner(lock, owner); }
   }
@@ -425,12 +427,12 @@ export class ChiefLedger {
     return item;
   }
 
-  async save(item: LedgerItem): Promise<void> {
-    if (!item.blocked) {
+  async save(item: LedgerItem, progressOnly = false): Promise<void> {
+    if (!progressOnly && !item.blocked) {
       const urls = safePrUrls(item.executor === "chief" && item.prUrls ? item.prUrls : item.text ?? "", item.entryType);
       if (item.prUrls || urls.length) item.prUrls = urls;
     }
-    item.updatedAt = new Date().toISOString();
+    if (!progressOnly) item.updatedAt = new Date().toISOString();
     await this.store.set(this.prefix + item.id, JSON.stringify(item), STATE_TTL_SECONDS);
   }
 

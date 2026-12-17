@@ -1,12 +1,12 @@
 import { hasSecret } from "./secret-scan.js";
 import { timingSafeEqual } from "node:crypto";
-import { loadRelayConfig } from "./config.js";
-import { ChiefLedger, applyResult, closeChiefIssue, deliverChiefRound, getChiefIssue,
-  idPattern, tsPattern, type ChiefResult } from "./chief-ledger.js";
-import { syncCard } from "./chief-dm.js";
+import { loadRelayConfig, type RelayConfig } from "./config.js";
+import { ChiefLedger, applyResult, blockSecret, cardSummary, closeChiefIssue, deliverChiefRound, getChiefIssue,
+  idPattern, tsPattern, unsafeOwnerText, type ChiefResult } from "./chief-ledger.js";
+import { detailText, formatDetailMrkdwn, redactSensitiveLinks, showThreadStatus, stageLimit, syncCard, updateProgressCard } from "./chief-dm.js";
 import { getIssue } from "./multica-api.js";
 import { digest } from "./thread-router.js";
-import { startChief } from "./chief.js";
+import { beforeDeadline, startChief } from "./chief.js";
 
 function validToken(token: string, expected: string) {
   const value = Buffer.from(token);
@@ -16,11 +16,20 @@ function validToken(token: string, expected: string) {
 const reject = (status: number) => Response.json({ accepted: false }, { status });
 
 interface Report extends ChiefResult {
+  kind?: string;
+  status?: string;
+  loadingMessages?: string[];
   id?: string;
   issueId: string;
   revision?: number;
   channelId?: string;
   messageTs?: string;
+}
+
+function validStage(value: unknown, c: RelayConfig): value is string {
+  return typeof value === "string" && !!value.trim() && value.length <= stageLimit &&
+    !/[\p{Cc}\p{Cs}\u2028\u2029<>]|https?:|www\.|%[\da-f]{2}/iu.test(value) &&
+    !!cardSummary(value, c) && !unsafeOwnerText(value.trim(), c);
 }
 
 function validResult(data: Report, review: boolean) {
@@ -62,6 +71,34 @@ export async function chiefCallback(request: Request, env: NodeJS.ProcessEnv = p
     }
     let data: Report;
     try { data = await request.json() as Report; } catch { return reject(400); }
+    if (data?.kind === "progress") {
+      if (review) return reject(403);
+      const { id, revision, issueId, status, loadingMessages } = data;
+      if (typeof id !== "string" || !idPattern.test(id) || !Number.isSafeInteger(revision) || revision! < 1 ||
+          typeof issueId !== "string" || !/^[\w-]{1,100}$/u.test(issueId) || !validStage(status, c) ||
+          (loadingMessages !== undefined && (!Array.isArray(loadingMessages) || !loadingMessages.length ||
+            loadingMessages.length > 10 || !loadingMessages.every(message => validStage(message, c))))) return reject(400);
+      return await ledger.locked(id, async () => {
+        const item = await ledger.get(id);
+        if (!item || item.executor !== "chief" || item.blocked || item.revision !== revision) return reject(409);
+        // An issue or comment can start a run before Relay recovers a lost POST response.
+        if (item.status === "open" && ((item.creating && !item.multicaIssueId) ||
+            (item.multicaIssueId === issueId && item.commentingRevision === revision && item.pendingCommentHash)))
+          return Response.json({ accepted: false }, { status: 409, headers: { "x-chief-delivery": "pending" } });
+        if (item.status !== "running" || item.multicaIssueId !== issueId) return reject(409);
+        try { await getChiefIssue(c, issueId, beforeDeadline(bounded, Date.now() + 2000)); }
+        catch (error) {
+          if (error instanceof Error && error.message === "invalid_issue_scope") return reject(409);
+          throw error;
+        }
+        item.progressStage = status;
+        item.progressAt = new Date().toISOString();
+        await ledger.save(item, true);
+        await updateProgressCard(c, item, bounded);
+        await showThreadStatus(c, item, bounded, loadingMessages);
+        return Response.json({ accepted: true, status: "running", blocked: false });
+      });
+    }
     if (!validResult(data, review)) return reject(400);
     const id = review ? digest([c.teamId, data.channelId, data.messageTs].join(":")) : data.id!;
     const hash = digest(JSON.stringify([data.issueId, data.revision, data.outcome, data.tier,
@@ -79,7 +116,11 @@ export async function chiefCallback(request: Request, env: NodeJS.ProcessEnv = p
           if (review) await getIssue(c, data.issueId, bounded);
           else await getChiefIssue(c, data.issueId, bounded);
         }
-        applyResult(item, data, c);
+        if (cardSummary(data.summary, c) === undefined || formatDetailMrkdwn(detailText(data), c) === undefined)
+          blockSecret(item);
+        else applyResult(item, { ...data, summary: redactSensitiveLinks(data.summary, c),
+          details: data.details && redactSensitiveLinks(data.details, c),
+          draftReply: data.draftReply && redactSensitiveLinks(data.draftReply, c) }, c);
         item.resultHash = hash;
         if (data.outcome === "not_review" && !item.blocked && item.entryType === "pr_review") {
           await ledger.setReviewContext(ledger.reviewKey({ ...item, teamId: c.teamId }), id, true);
@@ -92,8 +133,11 @@ export async function chiefCallback(request: Request, env: NodeJS.ProcessEnv = p
         }
         await ledger.save(item);
       }
-      if (item.status === "open") await startChief(c, ledger, item, bounded);
+      const starting = item.status === "open";
+      if (starting) await startChief(c, ledger, item, bounded);
+      if (item.status !== "running") await showThreadStatus(c, item, bounded);
       await Promise.all([syncCard(c, ledger, item, bounded), closeChiefIssue(c, item, bounded)]);
+      if (starting && item.status === "running") await showThreadStatus(c, item, bounded);
       return Response.json({ accepted: true, status: item.status, blocked: !!item.blocked });
     });
   } catch {

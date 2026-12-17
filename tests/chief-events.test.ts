@@ -213,7 +213,7 @@ describe("signed personal ingress", () => {
     await f.admit(pr); await f.consume(); await f.consume();
     expect(f.issues.map(x => x.assignee_id)).toEqual(["review-agent"]);
     expect(f.posts).toHaveLength(1);
-    expect(f.items()).toMatchObject([{ status: archived ? "dismissed" : "running", multicaIssueId: "issue-0" }]);
+    expect(f.items()).toMatchObject([{ status: archived ? "dismissed" : "running", executor: "review", multicaIssueId: "issue-0" }]);
   });
   it("does not hold ordinary mentioned replies for a nonexistent Review", async () => {
     const f = fixture();
@@ -865,6 +865,11 @@ describe("Chief queue recovery across operations", () => {
     await f.admit({ ...dm, ts: "102.001", thread_ts: dm.ts, text: "修复" }, auth);
     expect((await f.consume()).status).toBe(503);
     const report = { id: f.items()[0].id, revision: 2, issueId: "issue-0", tier: "semi", summary: "早到回执" };
+    const pending = await f.report({ kind: "progress", id: report.id, revision: 2, issueId: "issue-0", status: "核对" });
+    expect(pending.status).toBe(409);
+    expect(pending.headers.get("x-chief-delivery")).toBe("pending");
+    expect(f.items()[0].progressAt).toBeUndefined();
+    expect(await (await f.current(report.id, 2, "issue-0")).json()).toEqual({ current: false });
     expect((await f.report({ ...report, revision: 1 })).status).toBe(409);
     const { content } = f.comments[0];
     f.comments[0].content += "tampered";
