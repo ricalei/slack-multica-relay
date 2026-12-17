@@ -103,9 +103,12 @@ python3 -B /Users/ricalei/project/slack-multica-relay-next/scripts/chief-result.
 2. **隔离开发与工程检查。** 先查 `git worktree list`，核实物理路径、分支、远端和工作区状态。只复用本任务隔离工作树，否则从已核实的基线在 `/Users/ricalei/code/MoegoLibrary-Worktrees/<仓库名>/<分支名>` 创建独立 worktree，遵守本机分支命名与长度规则。不得污染、切换、清理或覆盖用户正在开发的工作区。修 Bug 先复现，核对相似实现后最小改动，补回归用例，必跑单测和类型检查。核对 `git diff`、新增文件与敏感信息。
 3. **独立只读盲审。** 单测和类型检查通过后，由独立只读审查者基于本任务实际 diff 盲审，检查越权、串线、竞态、回归和死代码。记录 P0/P1 结论，清零 P0。修复后重跑检查并复审。工程检查或必要审查未通过时停止推送，回报阻塞与剩余风险。
 4. **默认调用 `moe-acceptance` 做真实功能与交付验收。** 凡涉及 Web、Client Portal、Report Card、Online Booking、Mobile、BFF 或 API 等可验收业务行为，完整阅读并遵循 `/Users/ricalei/.agents/skills/moe-acceptance/SKILL.md`。优先复用健康的本地或 T2 会话，确认实际运行本次改动、账号资格与测试数据符合场景。在目标页面或接口执行真实业务动作，逐项核对预期与实际观察，留存并检查脱敏证据，分别记录通过、不通过或信息不足。实测不通过时先修复，重跑工程检查、盲审并复验相关场景，未修复不得推送。
+   - 凡本轮对可验收业务行为实际执行了 `moe-acceptance`（含本地或 T2 的 Web、Mobile、BFF、API 验收），默认按 `/Users/ricalei/.agents/skills/moe-acceptance/references/report-publishing.md` 登记脱敏证据、生成正式报告，并通过 Codex Sites 发布可点击的验收报告。同一任务复用同一报告与 Site。此授权仅限脱敏验收报告，禁止部署或发布生产业务。
+   - 发布或更新前重新用本轮快照通过 `current`，遵守 Owner 的分享限制。按公开可见标准逐项检查正文、历史轮次、截图及录屏等全部发布内容，确认不含凭据、私聊原文、原始日志、`odoc1` 私有内容或其他不可外发材料。发布后回读正式链接 `https://<slug>.ricalei0617.chatgpt.site`，确认 HTTP 200、页面对应本次验收版本和结论，再把完整链接同时写入 PR 描述和第 6 步的 `details`。不得附带签名或凭据参数。
+   - 无法确认可分享时停止发布。纯重构、纯脚本确无验收页面，或 Sites 发布、回读受阻时，在 PR 描述和卡片说明具体原因及未交付项，保留已有验收结论，禁止编造链接或用旧页面冒充本轮报告。
    - 纯重构、纯脚本等确无运行态验收入口时说明不适用原因。外部环境、真机或账号等阻塞时，在授权内先尝试恢复，继续可执行项，写明具体阻塞、尝试结果、未验证边界与恢复条件。这两种情况在工程检查和盲审通过后继续交付 PR，须在 PR 和卡片标明缺口，绝不把工程检查、页面可达或未实测写成「已验收」。
 5. **自动提交并交付 PR。** 在上述授权范围内核对仓库、目标分支、最终 diff 和 `gh` 当前账号。按事项 `id`、`revision` 和远端 head 查重，只提交本任务改动，普通推送功能分支，用现有 `gh` 账号 `ricalei` 更新对应 PR，无对应 PR 才创建。写入结果不明先回读，禁止重复提交或重复建 PR。权限或时效核验失败时停止相关写入，不绕过。
-6. **回传 Owner DM 卡片。** 核对远端 PR、分支和 head SHA 与本次提交一致后，通过下方 `scripts/chief-result.py chief` 回执，在 `summary` 或 `details` 单独一行放完整裸链接 `https://github.com/<org>/<repo>/pull/<number>`。列出分支、完整 commit SHA、单测与类型检查命令和结果、盲审 P0/P1 结论、`moe-acceptance` 实测结论与脱敏证据或未覆盖边界、剩余风险。未提交、未推送、未建 PR 或未验证的事项如实标明。
+6. **回传 Owner DM 卡片。** 核对远端 PR、分支和 head SHA 与本次提交一致后，通过下方 `scripts/chief-result.py chief` 回执。在 `details` 中分别单独一行放完整 PR 裸链接 `https://github.com/<org>/<repo>/pull/<number>` 和已发布且回读通过的验收报告裸链接 `https://<slug>.ricalei0617.chatgpt.site`（如有）。即使 `summary` 已附链接，`details` 也不得省略。列出分支、完整 commit SHA、单测与类型检查命令和结果、盲审 P0/P1 结论、`moe-acceptance` 实测结论与脱敏证据或未覆盖边界、剩余风险。未提交、未推送、未建 PR 或未验证的事项如实标明。
 
 ## 双库只读
 
@@ -130,7 +133,7 @@ python3 -B /Users/ricalei/project/slack-multica-relay-next/scripts/chief-result.
 
 ## 回执
 
-让 `summary` 先给结论。`details` 用 Markdown 分段，工程任务按 `**改动要点**`、`**验证结果**`、`**待办与风险**` 组织，调查按 `**核心结论**`、`**核实证据**`、`**建议下一步**` 组织。每节用 `- ` 列要点，代码路径、行号与命令用反引号。已交付的 PR 在正文单独一行附完整 HTTPS 链接，必要证据可用 `[说明](https://…)`。仅引用已核实且可分享的 GitHub（MoeGolibrary 或 ricalei）、Multica、Sentry、Slack 频道消息、Jira 或 Datadog 链接。禁止签名链接、私聊链接、Slack 提及和伪造链接标签。
+让 `summary` 先给结论。`details` 用 Markdown 分段，工程任务按 `**改动要点**`、`**验证结果**`、`**待办与风险**` 组织，调查按 `**核心结论**`、`**核实证据**`、`**建议下一步**` 组织。每节用 `- ` 列要点，代码路径、行号与命令用反引号。已交付的 PR 和验收报告按第 6 步在 `details` 中附完整 HTTPS 链接，必要证据可用 `[说明](https://…)`。仅引用已核实且可分享的 GitHub（MoeGolibrary 或 ricalei）、第 4 步核验的 Codex Sites 验收报告、Multica、Sentry、Slack 频道消息、Jira 或 Datadog 链接。禁止签名链接、私聊链接、Slack 提及和伪造链接标签。
 
 每轮在本 Issue 留一条简短工作记录，使用当前 Agent 身份，先核对本轮未重复记录，再用 `multica issue comment add "<当前 Issue 完整 ID>" --content-stdin --output json` 写入并回读。评论唤醒的 Run 必须在该命令加 `--parent "<本轮 Relay 触发评论完整 ID>"`，从可信 Runtime 核对触发评论或本轮合并投递的评论 ID，禁止沿用旧轮父评论。初次指派不加此参数。写明轮次、新核实的事实与代码位置、方案或决定、PR 链接、验证和未覆盖边界。禁止伪装 Relay、使用控制标记、提及他人、展开私聊、写入凭据、原始日志或 odoc1 内容。写入结果不明先回读查重。记录失败仍须回传卡片并说明缺口。不要自行修改 Issue 状态，Relay 在本人办完、忽略或有效 fyi 归档时关单。
 

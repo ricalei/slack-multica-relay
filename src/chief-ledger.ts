@@ -37,6 +37,7 @@ export interface LedgerItem extends Source, Pick<ChiefResult, "summary" | "draft
   attachmentBlocked?: boolean;
   permalink: string;
   prUrls?: string[];
+  reportUrl?: string;
   tier: Tier;
   status: Status;
   progressStage?: string;
@@ -151,7 +152,7 @@ export function blockSecret(item: LedgerItem): void {
   item.prUrls = [];
   item.files = item.attachments = undefined;
   item.summary = "检测到疑似凭据，内容已拦截。请手动处理。";
-  item.draftReply = item.details = item.progressStage = item.progressAt = undefined;
+  item.draftReply = item.details = item.reportUrl = item.progressStage = item.progressAt = undefined;
 }
 
 const prUrl = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9][0-9]*$/u;
@@ -248,8 +249,7 @@ export function applyResult(item: LedgerItem, result: ChiefResult, c?: RelayConf
     return;
   }
   item.summary = result.summary;
-  item.details = result.details;
-  item.draftReply = result.draftReply;
+  Object.assign(item, { details: result.details, draftReply: result.draftReply, reportUrl: undefined });
   if (item.executor === "chief") {
     // A newly delivered PR must remain visible even when the request already linked five PRs.
     item.prUrls = safePrUrls([...safePrUrls(result.summary, "mention"), ...safePrUrls(result.details ?? "", "mention"),
@@ -289,7 +289,7 @@ export function applyAction(item: LedgerItem, action: OwnerAction, operationId: 
   item.executor = "chief";
   item.tier = item.manualOnly ? "manual" : "semi";
   item.status = "open";
-  item.details = item.draftReply = undefined;
+  item.details = item.draftReply = item.reportUrl = undefined;
   item.commentingRevision = item.pendingCommentHash = undefined;
   item.creating = false;
 }

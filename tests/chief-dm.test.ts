@@ -2,8 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 import { auth, dm, env, fixture, mention, pr } from "./chief-fixture.js";
 import { deliverReviewOrChief } from "../src/chief.js";
 import { loadRelayConfig } from "../src/config.js";
-import { applyResult, newItem } from "../src/chief-ledger.js";
-import { card, formatDetailMrkdwn, setThreadStatus, splitDetail } from "../src/chief-dm.js";
+import { applyAction, applyResult, newItem } from "../src/chief-ledger.js";
+import { card, formatDetailMrkdwn, setThreadStatus, splitDetail, syncCard } from "../src/chief-dm.js";
+import { digest } from "../src/thread-router.js";
 vi.mock("@upstash/qstash", () => ({ Receiver: class { verify = async () => true; } }));
 
 describe("Chief DM cards", () => {
@@ -409,6 +410,131 @@ describe("Chief thread status", () => {
 
 describe("Chief rich detail", () => {
   const c = loadRelayConfig(env);
+  const site = "https://qa-7.ricalei0617.chatgpt.site";
+  const report = `<${site}|📊 验收报告>`;
+  const prUrl = "https://github.com/ricalei/demo/pull/17";
+  function delivered(summary: string, details?: string) {
+    const item = newItem("a".repeat(64), { entryType: "dm", channelId: "D1", messageTs: "1.001",
+      threadTs: "1.001", requesterId: "U1", manualOnly: false, text: "task" });
+    item.status = "running";
+    applyResult(item, { summary, details, tier: "semi" }, c);
+    item.resultHash = "result";
+    return item;
+  }
+  it("uses the first valid report from summary then details, with a friendly default or a Markdown label", () => {
+    const path = site + "/cases#c1";
+    expect(formatDetailMrkdwn(`${site}。 [用例](${path})`, c)).toBe(`${report}。 <${path}|用例>`);
+    const relative = `[旧 ${path} 报告](docs/old)`;
+    expect(formatDetailMrkdwn(relative, c)).toBe(relative);
+    const details = `${relative} \`${path}\` <https://evil.test|报告 ${path}> [a|b](${path}) [报告](${site}) ${path}`;
+    const item = delivered("ok", details);
+    expect(card(item, c).blocks[1]).toMatchObject({
+      elements: [{ text: `${report} · <${item.permalink}|💬 查看原消息>` }],
+    });
+    expect(card(delivered(path, details)).blocks[1]).toMatchObject({
+      elements: [{ text: `<${path}|📊 验收报告> · <${item.permalink}|💬 查看原消息>` }],
+    });
+    for (const valid of [site.replace("qa-7", "x"), site.replace("qa-7", "x".repeat(63)), site + "/" + "x".repeat(239 - site.length)])
+      expect(formatDetailMrkdwn(valid, c)).toBe(`<${valid}|📊 验收报告>`);
+  });
+  it("never promotes lookalikes, credentials, invalid labels or traversal to report links", () => {
+    for (const url of ["https://evil-ricalei0617.chatgpt.site.attacker.com", "https://other.chatgpt.site",
+      "https://ricalei0617.chatgpt.site", site + ".evil", site.replace("https:", "http:"),
+      ...["x.y", "-x", "x-", "a_b", "x".repeat(64), "user@x"].map(x => site.replace("qa-7", x)),
+      site + "@evil.test", site + ":443", site + ":80/", site + "/../path", site + "/path/..",
+      site + "/%2e%2E/x", site + "/%252e%252e/x", site + "/x?sig=x", site + "/?X-Amz-Signature=x",
+      site + "?%61uth=x", site + "?a=1&token=x", site + "#password=x", site + "/" + "x".repeat(240 - site.length)]) {
+      const target = `${url} [查看](${url})`;
+      expect(formatDetailMrkdwn(target, c), url).not.toContain("<");
+      const item = delivered(target, target);
+      expect(JSON.stringify(card(item, c).blocks[1]), url).not.toContain("验收报告");
+      expect(JSON.stringify(card({ ...item, reportUrl: url }, c).blocks[1]), url).not.toContain("验收报告");
+    }
+  });
+  it("keeps only a Chief result's report, retaining it on close but dropping it on a new round", async () => {
+    const f = fixture();
+    await f.admit({ ...dm, text: `<https://example.org|${site}>` }, auth); await f.consume();
+    expect(f.items()[0].summary).toBe(site);
+    expect(JSON.stringify(f.posts[0].blocks[1])).not.toContain(report);
+    await f.admit(pr); await f.consume();
+    const transfer = { channelId: pr.channel, messageTs: pr.ts, issueId: "issue-1", outcome: "not_review", summary: site, details: site };
+    expect((await f.report(transfer, env.CHIEF_REVIEW_CALLBACK_TOKEN)).status).toBe(200);
+    expect(JSON.stringify(f.slack.filter(x => x.method === "chat.update").at(-1).blocks[1])).not.toContain(report);
+    const handedOff = f.items()[1];
+    expect(f.posts.filter(x => x.thread_ts === handedOff.dmMessageTs)).toHaveLength(0);
+    const chief = { id: handedOff.id, revision: handedOff.revision, issueId: handedOff.multicaIssueId,
+      tier: "semi", summary: "已验收", details: site };
+    expect((await f.report(chief)).status).toBe(200);
+    const replies = f.posts.filter(x => x.thread_ts === handedOff.dmMessageTs);
+    expect(replies).toHaveLength(1);
+    expect(replies[0].blocks.at(-1).elements[0].text).toContain(report);
+    applyAction(handedOff, "dismiss", "dismiss");
+    expect(JSON.stringify(card(handedOff, c).blocks[1])).not.toContain(report);
+    const data = { id: f.items()[0].id, revision: 1, issueId: "issue-0", tier: "semi", summary: site };
+    expect((await f.report(data)).status).toBe(200);
+    const item = f.items()[0];
+    expect(item.reportUrl).toBe(site);
+    applyAction(item, "done", "close");
+    expect(JSON.stringify(card(item, c).blocks[1])).toContain(report);
+    const next = f.items()[0];
+    applyAction(next, "revise", "follow-up", "继续");
+    expect(next.reportUrl).toBeUndefined();
+    expect(JSON.stringify(card(next, c).blocks[1])).not.toContain(report);
+  });
+  it("shares the four links with the thread footer and recovers a lost reply by its original first block", async () => {
+    const f = fixture({ MULTICA_API_BASE_URL: "https://multica.devops.moego.dev" });
+    await f.admit(dm, auth); await f.consume();
+    const item = f.items()[0];
+    const details = `${prUrl}\n${site}\n${site}/second`;
+    const data = { id: item.id, revision: 1, issueId: item.multicaIssueId, tier: "semi", summary: "已交付", details };
+    f.state.loseCard = true;
+    expect((await f.report(data)).status).toBe(503);
+    const key = "detail_" + digest([item.id, item.revision, details].join(":"));
+    expect(f.posts[1].blocks[0]).toMatchObject({ block_id: key, text: { text: expect.stringContaining(report) } });
+    const footer = { type: "context", elements: [{ type: "mrkdwn", verbatim: true,
+      text: `<${prUrl}|🔗 PR #17> · ${report} · <https://multica.devops.moego.dev/rica/issues/issue-0|📋 查看实时日志> · <${item.permalink}|💬 查看原消息>` }] };
+    expect(f.posts[1].blocks.at(-1)).toEqual(footer);
+    expect(f.slack.filter(x => x.method === "chat.update").at(-1).blocks[1]).toEqual(footer);
+    for (let i = 0; i < 2; i++) expect((await f.report(data)).status).toBe(200);
+    expect(f.posts).toHaveLength(2);
+    expect(f.items()[0].postedDetail).toBe(key);
+  });
+  it.each(["旧", "旧 [QA]"])("skips %s labels on signed targets and keeps the following report", async label => {
+    const f = fixture();
+    await f.admit(dm, auth); await f.consume();
+    const item = f.items()[0];
+    const details = `[${label} ${site}/old 报告](https://sentry.io/x?sig=private-sig) ${site}\n${site}/second`;
+    expect((await f.report({ id: item.id, revision: 1, issueId: item.multicaIssueId, tier: "semi",
+      summary: "本轮验收", details })).status).toBe(200);
+    expect(f.items()[0].reportUrl).toBe(site);
+    expect(f.posts[1].blocks[0].text.text).not.toContain(`<${site}/old|`);
+    expect(f.posts[1].blocks.at(-1).elements[0].text).toContain(report);
+    expect(JSON.stringify([f.slack, [...f.kv]])).not.toContain("private-sig");
+  });
+  it("does not surface PRs or reports from blocked results, even if stored links remain", async () => {
+    const f = fixture();
+    await f.admit({ ...dm, text: prUrl }, auth); await f.consume();
+    const item = f.items()[0];
+    const data = { id: item.id, revision: 1, issueId: item.multicaIssueId, tier: "semi",
+      summary: site, details: prUrl + " " + env.CHIEF_CALLBACK_TOKEN };
+    expect(await (await f.report(data)).json()).toMatchObject({ blocked: true });
+    expect(f.posts).toHaveLength(1);
+    const stale = { ...f.items()[0], summary: site, details: site, prUrls: [prUrl], reportUrl: site };
+    await syncCard(loadRelayConfig(f.cfg), f.ledger, stale, f.fetcher);
+    expect(f.posts).toHaveLength(1);
+    expect(JSON.stringify(f.slack.filter(x => x.method === "chat.update"))).not.toMatch(/chatgpt\.site|github\.com/u);
+  });
+  it("reserves a footer block even for oversized stored details", async () => {
+    const f = fixture();
+    await f.admit(dm, auth); await f.consume();
+    const item = { ...f.items()[0], status: "awaiting_approval" as const, resultHash: "result", details: site + "\n" + "长".repeat(150000) };
+    await syncCard(loadRelayConfig(f.cfg), f.ledger, item, f.fetcher);
+    const { blocks } = f.posts[1];
+    expect(blocks.length).toBeLessThanOrEqual(50);
+    expect(blocks[0].block_id).toBe(item.postedDetail);
+    expect(blocks.at(-2).text.text).toContain("省略");
+    expect(blocks.at(-1)).toMatchObject({ type: "context", elements: [{ text: expect.stringContaining(report) }] });
+  });
   it("formats headings, lists and allowlisted links without parsing code or accepting manual Slack syntax", () => {
     const links = ["github.com/MoeGolibrary/web/pull/768", "github.com/ricalei/repo", "multica.devops.moego.dev/rica/issues/1",
       "sentry.io/1", "moego.sentry.io/issues/1", "m.slack.com/archives/C1/p123", "m.atlassian.net/browse/ABC-1", "app.datadoghq.com/logs"];

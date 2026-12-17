@@ -73,7 +73,7 @@ export function issueLink(item: LedgerItem, c?: RelayConfig): string {
   return `<${host}/rica/issues/${item.multicaIssueId}|📋 查看实时日志>`;
 }
 
-function cardLinks(item: LedgerItem, c?: RelayConfig): string {
+function cardLinks(item: LedgerItem, c?: RelayConfig) {
   let urls = item.blocked ? [] : safePrUrls(item.prUrls ?? item.text ?? "", item.entryType);
   // Old initial previews are raw prefixes and can end inside a link or its label.
   if (!item.blocked && !item.prUrls && !urls.length && !item.text?.startsWith(item.summary))
@@ -84,17 +84,19 @@ function cardLinks(item: LedgerItem, c?: RelayConfig): string {
     const repo = duplicate ? url.split("/")[4] + " " : "";
     return `<${url}|🔗 ${repo}PR #${number}>`;
   });
-  if (item.permalink.length <= 400 && slackPermalink.test(item.permalink))
-    links.push(`<${item.permalink}|💬 查看原消息>`);
+  const report = firstReport(item, c);
+  if (report) links.push(`<${report}|📊 验收报告>`);
   const issue = issueLink(item, c);
   if (issue) links.push(issue);
-  return links.join(" · ") || "查看原消息";
+  if (item.permalink.length <= 400 && slackPermalink.test(item.permalink))
+    links.push(`<${item.permalink}|💬 查看原消息>`);
+  return { type: "context", elements: [mrkdwn(links.join(" · ") || "查看原消息")] };
 }
 
 export function card(item: LedgerItem, c?: RelayConfig) {
   const title = titles[item.entryType] + " · " + labels[item.status];
   const heading = `${icons[item.status]} *${title}*  \`${item.tier}\``;
-  const summary = cardSummary(item.summary, c) ?? "敏感内容已拦截";
+  const summary = item.blocked ? "敏感内容已拦截，请手动处理。" : cardSummary(item.summary, c) ?? "敏感内容已拦截";
   const running = item.executor === "chief" && item.status === "running" && !item.blocked;
   const stage = running && item.progressStage && cardSummary(item.progressStage, c);
   const time = Date.parse(item.progressAt ?? "");
@@ -108,7 +110,7 @@ export function card(item: LedgerItem, c?: RelayConfig) {
     text: title + " · " + item.tier,
     blocks: [
       { type: "section", block_id: "chief_" + item.id, text: mrkdwn(heading + "\n" + summary + progress) },
-      { type: "context", elements: [mrkdwn(cardLinks(item, c))] },
+      cardLinks(item, c),
       ...(finished(item) ? [] : [{ type: "actions", elements: actions.map(([key, label]) => ({
         type: "button", action_id: "chief_item_" + key, text: plain(label), value: item.id + ":" + item.revision,
       })) }]),
@@ -194,6 +196,37 @@ export function redactSensitiveLinks(text: string, c: RelayConfig): string {
   });
 }
 
+// Validate the original spelling before URL parsing can normalize ports or dot segments.
+// Public Sites reports need only a clean path and an optional section anchor.
+const reportSite = /^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ricalei0617\.chatgpt\.site(?:\/[a-zA-Z0-9._~/-]*)?(?:#[a-zA-Z0-9._~-]+)?$/u;
+function isReportUrl(raw: string, c?: RelayConfig): boolean {
+  return raw.length <= 240 && reportSite.test(raw) &&
+    !/\/\.{1,2}(?:\/|#|$)/u.test(raw) && URL.canParse(raw) && !hasSecret(raw, c);
+}
+
+// Skip code, Slack syntax and unsupported Markdown links as units. A redacted target can lose
+// its closing parenthesis, so stop at whitespace before the next bare URL.
+const detailTokens = /```[\s\S]*?(?:```|$)|`[^`\r\n]*`|&lt;[^\n]*?&gt;|\[([^\]\r\n`]{1,200})\]\((https:\/\/[^\s()`]+)\)|\[(?:[^\[\]\r\n]|\[[^\[\]\r\n]*\])*\]\([^\s)]*\)?|(?<![\w=/])https:\/\/[^\s`，。；！？）]+/giu;
+const bareTarget = (token: string) => /\/\.{1,2}[.,;)\]]*$/u.test(token) ? token : token.replace(/[.,;)\]]+$/u, "");
+
+// During a handoff the new round can still carry the Router's receipt hash and details.
+const canShowResult = (item: LedgerItem) => !item.blocked && item.status !== "open" && item.status !== "running";
+
+function firstReport(item: LedgerItem, c?: RelayConfig) {
+  if (!canShowResult(item) || item.executor !== "chief") return;
+  if (typeof item.reportUrl === "string" && isReportUrl(item.reportUrl, c)) return item.reportUrl;
+  if (!item.resultHash) return;
+  for (const text of [item.summary, item.details]) {
+    if (!text || !text.includes(".ricalei0617.chatgpt.site")) continue;
+    for (const [token, label, target] of escapeSlack(text).matchAll(detailTokens)) {
+      if (!target && !token.startsWith("https://")) continue;
+      if (label && /[|`<>]/u.test(unescapeSlack(label))) continue;
+      const url = target ?? bareTarget(token);
+      if (isReportUrl(url, c)) return url;
+    }
+  }
+}
+
 function detailLink(target: string, label: string | undefined, c: RelayConfig) {
   const raw = unescapeSlack(target);
   if (!/^https:\/\/[a-z0-9.-]+(?:[/?#]|$)/iu.test(raw) || /[\\<>|`\s]/u.test(raw) ||
@@ -201,7 +234,8 @@ function detailLink(target: string, label: string | undefined, c: RelayConfig) {
   const url = new URL(raw);
   const host = url.hostname;
   const github = host === "github.com" && /^\/(?:MoeGolibrary|ricalei)\/[^/]+/iu.test(url.pathname);
-  if (!(github || host === "multica.devops.moego.dev" || /^(?:[a-z0-9-]+\.)*sentry\.io$/u.test(host) ||
+  const report = isReportUrl(raw, c);
+  if (!(github || report || host === "multica.devops.moego.dev" || /^(?:[a-z0-9-]+\.)*sentry\.io$/u.test(host) ||
       (/^(?:[a-z0-9-]+\.)+slack\.com$/u.test(host) && /^\/archives\/[CG][A-Z0-9]+\/p\d+\/?$/u.test(url.pathname)) ||
       /^(?:[a-z0-9-]+\.)+atlassian\.net$/u.test(host) || host === "app.datadoghq.com")) return;
   let decoded: string;
@@ -209,7 +243,7 @@ function detailLink(target: string, label: string | undefined, c: RelayConfig) {
   if (unsafeOwnerText(decoded, c) || /[?&#;](?:[^?&#;=]*token|authorization|api[_-]?key|password|signature)=/iu.test(decoded) ||
       /[\\<>|\u0000-\u001f]|\/\.{1,2}(?:\/|$)/u.test(decoded)) return;
   const pr = github && /\/pull\/([1-9]\d*)$/u.exec(url.pathname);
-  const title = label?.trim() || (pr ? "PR #" + pr[1] : target);
+  const title = label?.trim() || (pr ? "PR #" + pr[1] : report ? "📊 验收报告" : target);
   const link = "<" + target + "|" + title + ">";
   return link.length <= 2800 ? link : undefined;
 }
@@ -222,19 +256,18 @@ export function formatDetailMrkdwn(text: string, c: RelayConfig): string | undef
   if (cardSummary(text, c) === undefined) return;
   // Escape first. Only this pass may introduce Slack control characters. Code and manual links stay literal.
   const escaped = escapeSlack(redactSensitiveLinks(text, c));
-  const tokens = /```[\s\S]*?(?:```|$)|`[^`\r\n]*`|&lt;[^\n]*?&gt;|\[([^\]\r\n`]{1,200})\]\((https:\/\/[^\s()`]+)\)|(?<![\w=/])https:\/\/[^\s`，。；！？）]+/giu;
   const format = (part: string, start: number) => {
     const prefix = start && escaped[start - 1] !== "\n" ? " " : "";
     return (prefix + part).replace(/^(?:##|###)[ \t]+(.+)$/gmu, "*$1*")
       .replace(/\*\*([^*\r\n]+)\*\*/gu, "*$1*").replace(/^([ \t]*)-[ \t]+/gmu, "$1• ").slice(prefix.length);
   };
   let rendered = "", start = 0;
-  for (const match of escaped.matchAll(tokens)) {
+  for (const match of escaped.matchAll(detailTokens)) {
     const [token, label, target] = match;
     rendered += format(escaped.slice(start, match.index), start);
     if (target) rendered += detailLink(target, label, c) ?? token;
     else if (/^https:/iu.test(token)) {
-      const bare = token.replace(/[.,;)\]]+$/u, "");
+      const bare = bareTarget(token);
       rendered += (detailLink(bare, undefined, c) ?? bare) + token.slice(bare.length);
     } else rendered += token;
     start = match.index + token.length;
@@ -295,6 +328,12 @@ export async function updateProgressCard(c: RelayConfig, item: LedgerItem, fetch
 }
 
 export async function syncCard(c: RelayConfig, ledger: ChiefLedger, item: LedgerItem, fetchImpl: typeof fetch) {
+  // Manual closure drops resultHash. Keep only the verified report, never infer it from an archived preview.
+  const report = firstReport(item, c);
+  if (report && report !== item.reportUrl) {
+    item.reportUrl = report;
+    await ledger.save(item);
+  }
   await ledger.index(item);
   const channel = await openOwnerDm(c, fetchImpl);
   if (item.dmChannelId && channel !== item.dmChannelId) throw new Error("invalid_owner_dm");
@@ -312,15 +351,18 @@ export async function syncCard(c: RelayConfig, ledger: ChiefLedger, item: Ledger
   }
   const text = detailText(item);
   const key = "detail_" + digest([item.id, item.revision, text].join(":"));
-  if (text && item.resultHash) {
+  if (canShowResult(item) && text && item.resultHash) {
     if (item.postedDetail === key) return;
     const rendered = formatDetailMrkdwn(text, c);
     if (!rendered) throw new Error("secret_blocked");
+    const parts = splitDetail(rendered);
+    // Reserve one of Slack's 50 blocks for the links. Never cut through a link or code fence.
+    if (parts.length > 49) parts.splice(48, parts.length - 48, "…（详情过长，后续内容已省略）");
     await postOnce(c, ledger, item, key, {
       channel, thread_ts: item.dmMessageTs, text: "助理详情", unfurl_links: false, unfurl_media: false,
-      blocks: splitDetail(rendered).map((part, i) => ({
+      blocks: [...parts.map((part, i) => ({
         type: "section", block_id: i ? key + "_" + i : key, text: mrkdwn(part),
-      })),
+      })), cardLinks(item, c)],
     }, fetchImpl);
     item.posting = undefined;
     item.postedDetail = key;
