@@ -1,10 +1,11 @@
 import { createHmac } from "node:crypto";
 import type { RelayConfig } from "./config.js";
-import { ChiefLedger, applyAction, chiefTarget, finished, idPattern, messageContext, newItem, tsPattern,
+import { ChiefLedger, applyAction, chiefTarget, finished, idPattern, messageContext, newItem, tsPattern, unsafeOwnerText,
   type LedgerItem, type OwnerAction, type Source } from "./chief-ledger.js";
 import { openOwnerDm, recoverParent, syncCard } from "./chief-dm.js";
 import { enqueue } from "./queue.js";
-import { isBotReportMessage, isBotMessageAdmitted, extractBotIdentity, hasGitHubPrUrl, isSupportedMessage, isUserId, findTargetMention } from "./mentions.js";
+import { addSlackEyes } from "./reaction.js";
+import { isBotReportMessage, isBotMessageAdmitted, extractBotIdentity, hasGitHubPrUrl, isSupportedMessage, isUserId, findTargetMention, isCancelCommand } from "./mentions.js";
 import { digest, messageKey, type SlackThreadEvent, type ThreadRouteResult } from "./thread-router.js";
 import { ApiError, createIssue, findIssue } from "./multica-api.js";
 import { compareTimestamp } from "./cancellation.js";
@@ -51,6 +52,9 @@ type Tagged = SlackThreadEvent & { chiefTarget?: string; channelType?: string; e
 export function personalAdmitted(event: Tagged, c: RelayConfig): boolean {
   if (event.chiefTarget !== undefined && (!c.chief || event.routeId !== "review" ||
       event.chiefTarget !== chiefTarget(c))) return false;
+  // A pre-cutover Owner dispatch must never launch Bug alongside Chief. Keep the original cancellation path.
+  if (c.chief && event.routeId === "bug" && event.senderUserId === c.ownerSlackUserId &&
+      !direct(event.channelId) && event.operation !== "cancel") return false;
   if (!c.chief || event.routeId === "progress" || event.routeId === "bug") return true;
   return /^C[A-Z0-9]+$/u.test(event.channelId) && !["im", "mpim"].includes(event.channelType ?? "") ||
     /^G[A-Z0-9]+$/u.test(event.channelId) && event.channelType === "group";
@@ -96,6 +100,12 @@ async function resolveOwnerDm(c: RelayConfig, fetchImpl: typeof fetch) {
   return id;
 }
 
+function allowedChannel(channel: unknown, type: unknown, c: RelayConfig): channel is string {
+  return typeof channel === "string" && /^[CG][A-Z0-9]+$/u.test(channel) &&
+    type !== "im" && type !== "mpim" && (!channel.startsWith("G") || type === "group") &&
+    (c.allowAllChannels || c.allowedChannelIds.has(channel)) && !c.blockedChannelIds.has(channel);
+}
+
 export async function acceptPersonal(body: Record<string, unknown>, e: Record<string, unknown>, c: RelayConfig,
   start: number, fetchImpl: typeof fetch): Promise<Response | undefined> {
   const owner = c.ownerSlackUserId, bot = c.chief!.botUserId;
@@ -107,7 +117,11 @@ export async function acceptPersonal(body: Record<string, unknown>, e: Record<st
     const key = "eyes:" + messageId(c, e.item.channel, e.item.ts);
     return enqueue({ ...base, kind: "eyes", channel: e.item.channel, stamp: e.item.ts }, key, key, c, start, fetchImpl);
   }
-  if (direct(e.channel)) {
+  const channel = e.channel;
+  const addressed = typeof e.text === "string" && findTargetMention(e.text, new Set([bot]), new Set());
+  const dm = direct(channel);
+  let publish = fetchImpl;
+  if (dm) {
     const auths = Array.isArray(body.authorizations) ? body.authorizations : [];
     const authorized = auths.some(a =>
       record(a) && a.is_bot === true && a.user_id === bot && (!a.team_id || a.team_id === c.teamId));
@@ -115,8 +129,7 @@ export async function acceptPersonal(body: Record<string, unknown>, e: Record<st
     // Other users' bot-authorized support DMs keep the existing Bug route and allowlist.
     if (e.user !== owner) return authorized ? undefined : skipDm("missing_bot_auth");
     if (e.type !== "message" || !isSupportedMessage(e) || !ts(e.ts) ||
-        (e.thread_ts !== undefined && !ts(e.thread_ts)) || c.blockedChannelIds.has(e.channel)) return skipDm("invalid_message");
-    let publish = fetchImpl;
+        (e.thread_ts !== undefined && !ts(e.thread_ts)) || c.blockedChannelIds.has(channel)) return skipDm("invalid_message");
     if (!authorized) {
       // Slack can expose only the User installation when both installations subscribe to message.im.
       if (!auths.some(a => record(a) && a.is_bot === false && a.user_id === owner &&
@@ -129,16 +142,33 @@ export async function acceptPersonal(body: Record<string, unknown>, e: Record<st
       }
       publish = beforeDeadline(fetchImpl, start + 2600);
     }
-    const key = "dm:" + messageId(c, e.channel, e.ts);
-    const context = messageContext(e, c);
-    return enqueue({ ...base, kind: "dm", channel: e.channel, stamp: e.ts, thread: e.thread_ts ?? e.ts,
-      ...(context.blocked || hasSecret(String(e.text), c) ? { text: "", blocked: true } : { text: e.text, ...context }),
-      bot }, key, "dm:" + e.channel, c, start, publish);
+  } else {
+    if (typeof channel === "string" && channel.startsWith("D")) return skipDm("invalid_channel");
+    if (addressed && e.user !== owner) return; // Existing allowlisted Bug route.
+    if (!addressed) {
+      if (e.channel_type === "im" || e.channel_type === "mpim" ||
+          (typeof channel === "string" && channel.startsWith("G") && e.channel_type !== "group")) return ignored();
+      return;
+    }
+    if (body.team_id !== c.teamId || !allowedChannel(channel, e.channel_type, c) ||
+        !isSupportedMessage(e) || !ts(e.ts) || (e.thread_ts !== undefined && !ts(e.thread_ts))) return ignored();
   }
-  if (typeof e.channel === "string" && e.channel.startsWith("D")) return skipDm("invalid_channel");
-  if (typeof e.text === "string" && findTargetMention(e.text, new Set([bot]), new Set())) return;
-  if (e.channel_type === "im" || e.channel_type === "mpim" ||
-      (typeof e.channel === "string" && e.channel.startsWith("G") && e.channel_type !== "group")) return ignored();
+  if (c.blockedSenderIds.has(owner) || [e.user_team, e.team, e.source_team].some(t => t !== undefined && t !== c.teamId))
+    return ignored();
+  const thread = e.thread_ts ?? e.ts;
+  const key = dm ? "dm:" + messageId(c, channel, e.ts) : [c.teamId, channel, e.ts].join(":");
+  const flow = dm ? "dm:" + channel : "chief:" + messageId(c, channel, thread);
+  const message = { ...base, channel, stamp: e.ts, thread, bot, ...(e.channel_type === "group" ? { channelType: "group" } : {}) };
+  if (!dm && thread !== e.ts && isCancelCommand(String(e.text), new Set([bot]), new Set(), c.cancelKeywords)) {
+    // Only a permitted Bug sender can cancel both routes. Chief revocation never requires Bug access.
+    if ((c.bugRoute?.allowAllSenders ?? c.allowAllSenders) ||
+        (c.bugRoute?.allowedSenderIds ?? c.allowedSenderIds).has(owner)) return;
+    return enqueue({ ...message, kind: "owner_cancel" }, key, flow, c, start, publish);
+  }
+  const context = messageContext(e, c);
+  return enqueue({ ...message, kind: dm ? "dm" : "owner_mention",
+    ...(context.blocked || unsafeOwnerText(String(e.text), c) ? { text: "", blocked: true } : { text: e.text, ...context }) },
+    key, flow, c, start, publish);
 }
 
 async function slackRead(token: string, method: string, params: Record<string, string>, fetchImpl: typeof fetch) {
@@ -174,13 +204,19 @@ async function reviewInThread(c: RelayConfig, ledger: ChiefLedger, channelId: st
     hasGitHubPrUrl(String((await readMessage(c, channelId, threadTs, fetchImpl))?.text ?? ""));
 }
 
+type OwnerTrigger = { channel: string; stamp: string; input?: "text" | "note" };
+
 // Every deliberate new instruction creates a distinct todo. A comment alone does not guarantee a run.
-export async function startChief(c: RelayConfig, ledger: ChiefLedger, item: LedgerItem, fetchImpl: typeof fetch) {
+export async function startChief(c: RelayConfig, ledger: ChiefLedger, item: LedgerItem, fetchImpl: typeof fetch,
+  trigger?: OwnerTrigger) {
   const target = c.chief!;
   const marker = "<!-- chief:" + digest([ledger.prefix, item.id, item.revision].join(":")) + " -->";
   const title = "Personal Chief " + item.id.slice(0, 16) + " #" + item.revision;
   const { id, revision, entryType, requesterId, permalink, text, files, attachments, notes, summary, manualOnly } = item;
-  const description = marker + "\n" + JSON.stringify({ id, revision, entryType, requesterId, permalink,
+  // Only the signed message for this operation can identify a current instruction. Never inherit it on handoff.
+  const ownerInput = requesterId === c.ownerSlackUserId && !manualOnly ? trigger?.input : undefined;
+  item.ownerMessage = ownerInput && trigger ? { channel: trigger.channel, stamp: trigger.stamp } : undefined;
+  const description = marker + "\n" + JSON.stringify({ id, revision, entryType, requesterId, ownerInput, permalink,
     text: text.slice(0, 8000), files, attachments, notes: notes.slice(-5), previousDraft: item.previousDraft, summary, manualOnly })
     .replaceAll("<", "\\u003c").replaceAll(">", "\\u003e").replaceAll("@", "\\u0040");
   assertSafe(description, c);
@@ -206,7 +242,8 @@ export async function startChief(c: RelayConfig, ledger: ChiefLedger, item: Ledg
 }
 
 type Dispatch = () => Promise<ThreadRouteResult>;
-async function deliver(c: RelayConfig, ledger: ChiefLedger, item: LedgerItem, fetchImpl: typeof fetch, dispatch?: Dispatch) {
+async function deliver(c: RelayConfig, ledger: ChiefLedger, item: LedgerItem, fetchImpl: typeof fetch,
+  dispatch?: Dispatch, trigger?: OwnerTrigger) {
   let result: ThreadRouteResult = { action: "duplicate", issueId: item.multicaIssueId };
   try {
     if (item.status === "open" && item.executor === "review") {
@@ -216,7 +253,7 @@ async function deliver(c: RelayConfig, ledger: ChiefLedger, item: LedgerItem, fe
       item.status = !result.issueId || result.action === "ignored" ? "awaiting_owner" : "running";
       await ledger.save(item);
     } else if (item.status === "open") {
-      await startChief(c, ledger, item, fetchImpl);
+      await startChief(c, ledger, item, fetchImpl, trigger);
       result = { action: "created", issueId: item.multicaIssueId };
     }
   } catch (error) {
@@ -224,7 +261,11 @@ async function deliver(c: RelayConfig, ledger: ChiefLedger, item: LedgerItem, fe
     await syncCard(c, ledger, item, fetchImpl);
     throw error;
   }
-  await syncCard(c, ledger, item, fetchImpl);
+  const receipt = trigger && result.action === "created"
+    ? addSlackEyes(c.chief!.botToken, c.teamId, c.chief!.botUserId, trigger.channel, trigger.stamp, fetchImpl)
+      .catch(() => console.warn("chief_eyes_failed"))
+    : undefined;
+  await Promise.all([syncCard(c, ledger, item, fetchImpl), receipt]);
   return result;
 }
 
@@ -335,11 +376,20 @@ async function runPersonal(data: Record<string, unknown>, c: RelayConfig, fetchI
   if (!ts(stamp) || typeof channel !== "string" || !/^[CDG][A-Z0-9]+$/u.test(channel) ||
       c.blockedChannelIds.has(channel)) return ignored();
   const id = messageId(c, channel, stamp);
+  if (kind === "owner_cancel" && data.bot === c.chief!.botUserId && ts(thread) && allowedChannel(channel, data.channelType, c)) {
+    await ledger.claimOwnerMessage({ channelId: channel, threadTs: thread, id: "cancel" }, stamp);
+    return ignored();
+  }
   let source: Source;
-  if (kind === "dm" && direct(channel) && data.bot === c.chief!.botUserId && ts(thread) && typeof text === "string") {
+  let trigger: OwnerTrigger | undefined;
+  if ((kind === "dm" || kind === "owner_mention") && data.bot === c.chief!.botUserId && ts(thread) && typeof text === "string") {
+    if (kind === "dm" && !direct(channel)) return ignored();
+    if (kind === "owner_mention" && (!allowedChannel(channel, data.channelType, c) ||
+        (data.blocked !== true && !findTargetMention(text, new Set([c.chief!.botUserId]), new Set())))) return ignored();
     const context = messageContext(data, c);
-    const blocked = data.blocked === true || context.blocked === true || hasSecret(text, c);
-    if (thread !== stamp) {
+    const blocked = data.blocked === true || context.blocked === true || unsafeOwnerText(text, c);
+    // If this reply already started its own item, a later root must not adopt it on retry.
+    if (kind === "dm" && thread !== stamp && (await ledger.get(id))?.entryType !== "dm") {
       const root = await ledger.store.get(ledger.prefix + "dm:" + channel + ":" + thread)
         ?? await recoverParent(c, channel, thread, fetchImpl);
       const parent = root ?? messageId(c, channel, thread);
@@ -351,10 +401,10 @@ async function runPersonal(data: Record<string, unknown>, c: RelayConfig, fetchI
           await ledger.save(item);
         }
         if (!item || !((item.dmChannelId === channel && item.dmMessageTs === thread) ||
-            (item.entryType === "dm" && item.channelId === channel && item.messageTs === thread))) return;
+            (item.entryType === "dm" && item.channelId === channel && item.messageTs === thread))) return root ? ignored() : undefined;
         if (item.operationId !== id) {
-          if (item.replies?.includes(id)) return ignored();
-          if (finished(item)) return;
+          if (item.replies?.includes(id) || finished(item)) return ignored();
+          if (item.requesterId === c.ownerSlackUserId && !await ledger.claimOwnerMessage(item, stamp)) return ignored();
           (item.replies ??= []).push(id);
           if (blocked) item.blocked = true;
           if (context.files) {
@@ -365,11 +415,13 @@ async function runPersonal(data: Record<string, unknown>, c: RelayConfig, fetchI
           applyAction(item, "revise", id, text.slice(0, 2000));
           await ledger.save(item);
         }
-        return Response.json(await deliver(c, ledger, item, fetchImpl));
+        return Response.json(await deliver(c, ledger, item, fetchImpl, undefined,
+          { channel, stamp, input: text.trim() && text.length <= 2000 ? "note" : undefined }));
       });
       if (response) return response;
     }
-    source = { entryType: "dm", requesterId: c.ownerSlackUserId, channelId: channel, messageTs: stamp,
+    trigger = { channel, stamp, input: text.trim() && text.length <= 8000 ? "text" : undefined };
+    source = { entryType: kind === "dm" ? "dm" : "mention", requesterId: c.ownerSlackUserId, channelId: channel, messageTs: stamp,
       threadTs: thread, text, manualOnly: false, ...context, blocked };
   } else if (kind === "redacted" && !channel.startsWith("D") && ts(thread) &&
       (channel.startsWith("C") || data.channelType === "group") && data.channelType !== "mpim" && data.channelType !== "im") {
@@ -383,6 +435,11 @@ async function runPersonal(data: Record<string, unknown>, c: RelayConfig, fetchI
     const bot = extractBotIdentity(msg ?? {});
     if ((isUserId(user) && c.blockedSenderIds.has(user)) ||
         (bot.botId && c.blockedBotIds.has(bot.botId)) || (bot.appId && c.blockedAppIds.has(bot.appId))) return ignored();
+    // A reaction can arrive first. Only the signed message may dispatch an Owner command.
+    if (msg && user === c.ownerSlackUserId && !bot.isBot &&
+        (direct(channel) ? channel === await openOwnerDm(c, fetchImpl) :
+          (c.allowAllChannels || c.allowedChannelIds.has(channel)) &&
+          findTargetMention(String(msg.text), new Set([c.chief!.botUserId]), new Set()))) return ignored();
     // Never create a competing Chief issue while awaiting an independently signed PR mention.
     const reviewCandidate = !!msg && !direct(channel) &&
       !!findTargetMention(String(msg.text), c.targetUserIds, c.targetSubteamIds) &&
@@ -395,10 +452,17 @@ async function runPersonal(data: Record<string, unknown>, c: RelayConfig, fetchI
       manualOnly: !msg || bot.isBot || reviewCandidate || !await internal(c, user, fetchImpl) };
   } else return ignored();
   return ledger.locked(id, async () => {
-    const item = await ledger.get(id) ?? newItem(id, source, c);
-    if (item.entryType !== source.entryType) return ignored();
+    let item = await ledger.get(id);
+    if (trigger && item?.entryType === "eyes" && item.requesterId === "unknown" && !item.blocked &&
+        item.status === "awaiting_owner" && !item.multicaIssueId) {
+      const { dmMessageTs, dmChannelId, posting, revision } = item;
+      item = { ...newItem(id, source, c), dmMessageTs, dmChannelId, posting, revision: revision + 1 };
+    }
+    item ??= newItem(id, source, c);
+    if (item.entryType !== source.entryType || (trigger && item.operationId !== id)) return ignored();
+    if (trigger && !await ledger.claimOwnerMessage(item, stamp)) return ignored();
     await ledger.save(item);
-    return Response.json(await deliver(c, ledger, item, fetchImpl));
+    return Response.json(await deliver(c, ledger, item, fetchImpl, undefined, trigger));
   });
 }
 

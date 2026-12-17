@@ -48,6 +48,13 @@ export async function chiefCallback(request: Request, env: NodeJS.ProcessEnv = p
     const ledger = ChiefLedger.connect(c, bounded);
     if (request.method === "GET") {
       if (review) return reject(403);
+      const params = new URL(request.url).searchParams;
+      if (params.size) {
+        const id = params.get("id");
+        if (!id || !idPattern.test(id)) return reject(400);
+        const current = await ledger.currentOwnerIssue(id, params.get("revision"), params.get("issueId"), c);
+        return Response.json({ current }, { headers: { "cache-control": "no-store" } });
+      }
       const items = (await ledger.listOpen()).map(row => hasSecret(row.summary, c)
         ? { ...row, summary: "敏感内容已拦截" } : row);
       return Response.json({ items }, { headers: { "cache-control": "no-store" } });

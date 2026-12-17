@@ -3,6 +3,7 @@ import type { RelayConfig } from "./config.js";
 import { digest, threadKey, STATE_TTL_SECONDS } from "./thread-router.js";
 import { UpstashThreadStore, type ThreadStore } from "./thread-store.js";
 import { hasSecret } from "./secret-scan.js";
+import { compareTimestamp } from "./cancellation.js";
 
 export type Tier = "auto" | "semi" | "manual" | "fyi";
 export type Status = "open" | "running" | "awaiting_approval" | "awaiting_owner" | "done" | "dismissed";
@@ -49,6 +50,7 @@ export interface LedgerItem extends Source {
   revision: number;
   executor: "chief" | "review";
   operationId: string;
+  ownerMessage?: { channel: string; stamp: string };
   creating?: boolean;
   resultHash?: string;
   posting?: string;
@@ -98,6 +100,11 @@ function compactAttachment(raw: Record<string, unknown>): Attachment {
   return result;
 }
 
+const signed = /[?&#](?:amp;)?(?:sig(?:nature)?|x-(?:amz|goog)-(?:signature|credential)|auth|access_token|token|key-pair-id)=/iu;
+export function unsafeOwnerText(text: string, c: RelayConfig) {
+  return hasSecret(text, c) || signed.test(text);
+}
+
 export function messageContext(raw: { files?: unknown; attachments?: unknown }, c: RelayConfig):
   Pick<Source, "files" | "attachments" | "blocked"> {
   const rows = (value: unknown): Record<string, unknown>[] => Array.isArray(value)
@@ -105,7 +112,6 @@ export function messageContext(raw: { files?: unknown; attachments?: unknown }, 
   const rawFiles = rows(raw.files), rawAttachments = rows(raw.attachments);
   // Scan original strings before clipping, escaping or dropping excess rows.
   // Unfurls often repeat a signed URL in their free text, outside the dedicated URL fields.
-  const signed = /[?&#](?:amp;)?(?:sig(?:nature)?|x-(?:amz|goog)-(?:signature|credential)|auth|access_token|token|key-pair-id)=/iu;
   const unsafe = (row: Record<string, unknown>, keys: string[]) =>
     keys.some(key => typeof row[key] === "string" && (hasSecret(row[key], c) ||
       (!["permalink", "url_private", "from_url", "original_url"].includes(key) && signed.test(row[key]))));
@@ -239,6 +245,11 @@ export function applyResult(item: LedgerItem, result: ChiefResult, c?: RelayConf
   item.summary = result.summary;
   item.details = result.details;
   item.draftReply = result.draftReply;
+  if (item.executor === "chief") {
+    // A newly delivered PR must remain visible even when the request already linked five PRs.
+    item.prUrls = safePrUrls([...safePrUrls(result.summary, "mention"), ...safePrUrls(result.details ?? "", "mention"),
+      ...(item.prUrls ?? safePrUrls(item.text, item.entryType))], item.entryType);
+  }
   if (item.manualOnly) {
     item.tier = "manual";
     item.status = "awaiting_owner";
@@ -255,6 +266,7 @@ export type OwnerAction = "done" | "dismiss" | "revise" | "handoff";
 export function applyAction(item: LedgerItem, action: OwnerAction, operationId: string, note?: string): void {
   if (finished(item)) throw new Error("closed_item");
   item.operationId = operationId;
+  item.ownerMessage = undefined;
   item.revision++;
   item.resultHash = undefined;
   if (item.posting?.startsWith("detail_")) item.posting = undefined;
@@ -305,11 +317,43 @@ export class ChiefLedger {
 
   async save(item: LedgerItem): Promise<void> {
     if (!item.blocked) {
-      const urls = safePrUrls(item.text ?? "", item.entryType);
+      const urls = safePrUrls(item.executor === "chief" && item.prUrls ? item.prUrls : item.text ?? "", item.entryType);
       if (item.prUrls || urls.length) item.prUrls = urls;
     }
     item.updatedAt = new Date().toISOString();
     await this.store.set(this.prefix + item.id, JSON.stringify(item), STATE_TTL_SECONDS);
+  }
+
+  private latestKey(source: Pick<Source, "channelId" | "threadTs">) {
+    return this.prefix + "latest:" + digest(source.channelId + ":" + source.threadTs);
+  }
+
+  // The original message and its DM card share one chronological order, even across queue retries.
+  async claimOwnerMessage(item: Pick<LedgerItem, "channelId" | "threadTs" | "id">, stamp: string) {
+    const key = this.latestKey(item);
+    return this.locked(key, async () => {
+      const latest = await this.store.get(key);
+      if (latest) {
+        const [previous, id] = latest.split(":");
+        const order = compareTimestamp(stamp, previous);
+        if (order <= 0) return order === 0 && id === item.id;
+      }
+      await this.store.set(key, stamp + ":" + item.id, STATE_TTL_SECONDS);
+      return true;
+    });
+  }
+
+  async currentOwnerIssue(id: string, revision: string | null, issueId: string | null, c: RelayConfig) {
+    const item = await this.get(id);
+    if (!item?.ownerMessage || item.requesterId !== c.ownerSlackUserId || c.blockedSenderIds.has(item.requesterId) ||
+        item.manualOnly || item.blocked || item.executor !== "chief" || item.status !== "running" ||
+        String(item.revision) !== revision || item.multicaIssueId !== issueId) return false;
+    const { channel, stamp } = item.ownerMessage;
+    for (const room of [channel, item.channelId]) {
+      if (c.blockedChannelIds.has(room) || (!room.startsWith("D") && !c.allowAllChannels && !c.allowedChannelIds.has(room)))
+        return false;
+    }
+    return await this.store.get(this.latestKey(item)) === stamp + ":" + id;
   }
 
   reviewKey(source: { teamId: string; channelId: string; threadTs: string }): string {

@@ -34,6 +34,20 @@ class ChiefResultTest(unittest.TestCase):
         self.assertEqual(client.send("open", None, self.env), [])
         self.assertEqual(self.connect.return_value.request.call_args.args[0], "GET")
 
+    def test_current_owner_issue(self):
+        data = '{"id":"abc","revision":3,"issueId":"issue-1","ignored":"private"}'
+        self.response.read.return_value = b'{"current":true}'
+        self.assertEqual(client.send("current", io.StringIO(data), self.env), {"current": True})
+        args = self.connect.return_value.request.call_args.args
+        self.assertEqual(args[:3], ("GET", "/api/multica/chief?id=abc&revision=3&issueId=issue-1", None))
+        self.assertEqual(args[3]["Authorization"], "Bearer chief")
+
+    def test_stale_or_invalid_current_check_stops(self):
+        for body in [b'{"current":false}', b'{"current":"true"}', b'{"items":[]}']:
+            with self.subTest(body=body), self.assertRaises(ValueError):
+                self.response.read.return_value = body
+                client.send("current", io.StringIO('{"id":"abc","revision":3,"issueId":"old"}'), self.env)
+
     def test_no_redirect(self):
         self.response.status = 302
         with self.assertRaises(ValueError):

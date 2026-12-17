@@ -37,14 +37,16 @@ function signed(body: string, secret: string) {
 export function fixture(overrides: NodeJS.ProcessEnv = {}) {
   const cfg = { ...env, ...overrides };
   const queue: any[] = [], slack: any[] = [], issues: any[] = [], posts: any[] = [], comments: any[] = [];
+  const dedup: (string | null)[] = [];
   const kv = new Map<string, string>();
-  const state = { bot: "UBUG", dmUser: "U1", member: true, loseIssue: false, loseCard: false,
+  const state = { bot: "UBUG", dmUser: "U1", member: true, loseIssue: false, loseCard: false, reactionFailure: "",
     original: { ...mention, text: "私聊消息", thread_ts: "90.001" } as Record<string, unknown> };
   const fetcher: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
     const body = init?.body ? JSON.parse(String(init.body)) : {};
     const headers = new Headers(init?.headers);
     if (url.host === "qstash.upstash.io") {
+      dedup.push(headers.get("Upstash-Deduplication-Id"));
       queue.push(body);
       return Response.json({ messageId: "queued" });
     }
@@ -79,6 +81,10 @@ export function fixture(overrides: NodeJS.ProcessEnv = {}) {
       }
       if (method === "reactions.get") return Response.json({ ok: true, channel: url.searchParams.get("channel"),
         message: state.original });
+      if (method === "reactions.add" && state.reactionFailure) {
+        if (state.reactionFailure === "transport") throw new Error(env.CHIEF_CALLBACK_TOKEN);
+        return Response.json({ ok: false, error: state.reactionFailure });
+      }
       if (["chat.update", "views.open", "reactions.add"].includes(method!)) return Response.json({ ok: true });
     }
     if (url.host === "multica.test") {
@@ -114,5 +120,8 @@ export function fixture(overrides: NodeJS.ProcessEnv = {}) {
   const click = (payload: object, secret = "sign") => routeInteractivity(signed(
     new URLSearchParams({ payload: JSON.stringify(payload) }).toString(), secret),
     req => acceptSlackInteractivity(req, { ...loadReviewForwardRuntime(cfg), fetchImpl: fetcher }), cfg, fetcher);
-  return { cfg, queue, kv, slack, posts, issues, comments, state, items, ledger, admit, consume, report, click, fetcher };
+  const current = (id: string, revision: number, issueId: string, token = env.CHIEF_CALLBACK_TOKEN, override = {}) =>
+    chiefCallback(new Request("https://relay.test/api/multica/chief?" + new URLSearchParams({ id, revision: String(revision), issueId }),
+      { headers: { authorization: "Bearer " + token } }), { ...cfg, ...override }, fetcher);
+  return { cfg, queue, dedup, kv, slack, posts, issues, comments, state, items, ledger, admit, consume, report, current, click, fetcher };
 }

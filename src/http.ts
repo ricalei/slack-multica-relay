@@ -30,6 +30,7 @@ import { assignee, threadScopeId } from "./multica-api.js";
 import { UpstashThreadStore } from "./thread-store.js";
 import { enqueue } from "./queue.js";
 import { canLogBot, acceptPersonal, tagPersonal, consumePersonal, deliverReviewOrChief, personalAdmitted } from "./chief.js";
+import { ChiefLedger } from "./chief-ledger.js";
 import { compactEvent } from "./task-presentation.js";
 
 export function json(value: unknown, status = 200): Response {
@@ -500,6 +501,7 @@ export async function consumeQueue(
   } catch {
     return consumerFailure("invalid_event");
   }
+  const primary = config;
   if (event.routeId) {
     const selected = routeConfig(event.routeId, config);
     if (!selected || event.routeTarget !== routeTarget(selected))
@@ -549,6 +551,11 @@ export async function consumeQueue(
     });
   };
   try {
+    // Owner cancellation also supersedes earlier Chief commands, even when no Bug run exists.
+    if (primary.chief && event.routeId === "bug" && event.operation === "cancel" &&
+        event.senderUserId === primary.ownerSlackUserId && /^[CG]/u.test(event.channelId)) {
+      await ChiefLedger.connect(primary, boundedFetch).claimOwnerMessage({ ...event, id: "cancel" }, event.messageTs);
+    }
     const dispatch = () => routeSlackThreadEvent(
       event,
       {

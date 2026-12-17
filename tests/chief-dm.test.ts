@@ -154,6 +154,40 @@ describe("Chief DM cards", () => {
 });
 
 describe("ledger, callbacks and DM delivery", () => {
+  it("merges only safe Chief result PRs, keeping new links visible across saves and replay", async () => {
+    const f = fixture();
+    const url = (n: number) => "https://github.com/org/repo/pull/" + n;
+    await f.admit({ ...dm, text: "参考 " + [1, 2, 3, 4, 5].map(url).join(" ") }, auth);
+    await f.consume();
+    const item = f.items()[0];
+    const report = { id: item.id, revision: 1, issueId: item.multicaIssueId, tier: "semi",
+      summary: "已创建 " + url(6) + " " + url(9) + "?redirect=1",
+      details: [url(6), "<" + url(7) + "|PR>", "<https://evil.test/|PR " + url(8) + ">",
+        url(10).replace("github.com", "github.com.fake"), url(11) + "/files", url(12) + "#foo"].join(" "),
+      draftReply: url(13) };
+    for (let i = 0; i < 2; i++) expect((await f.report(report)).status).toBe(200);
+    expect(f.items()[0].prUrls).toEqual([6, 7, 1, 2, 3].map(url));
+    const links = f.slack.filter(x => x.method === "chat.update").at(-1).blocks[1].elements[0].text;
+    expect(links).toContain("<" + url(6) + "|🔗 PR #6>");
+    expect(links).toContain("<" + url(7) + "|🔗 PR #7>");
+    expect(links).not.toContain("evil.test");
+    await f.admit({ ...dm, ts: "101.001", thread_ts: item.dmMessageTs, text: "再检查" }, auth);
+    await f.consume();
+    expect(f.items()[0].prUrls).toEqual([6, 7, 1, 2, 3].map(url));
+  });
+  it("never adds links from a Router callback or a secret-blocked Chief result", async () => {
+    const f = fixture();
+    const summary = "https://github.com/org/other/pull/123";
+    await f.admit(pr); await f.consume();
+    await f.report({ issueId: "issue-0", channelId: pr.channel, messageTs: pr.ts,
+      outcome: "approved", summary }, env.CHIEF_REVIEW_CALLBACK_TOKEN);
+    expect(f.items()[0].prUrls).toEqual(["https://github.com/org/repo/pull/19"]);
+    await f.admit(dm, auth); await f.consume();
+    await f.report({ id: f.items()[1].id, revision: 1, issueId: "issue-1", tier: "semi",
+      summary, details: env.CHIEF_CALLBACK_TOKEN });
+    expect(f.items()[1]).toMatchObject({ blocked: true, prUrls: [] });
+  });
+
   it("hard-limits tiers independently of the callback parser", () => {
     for (const manualOnly of [true, false]) {
       const item = newItem("id", { entryType: "mention", channelId: "C1", messageTs: "1.0", threadTs: "1.0",

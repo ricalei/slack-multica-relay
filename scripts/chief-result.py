@@ -4,7 +4,7 @@ from http.client import HTTPSConnection, HTTPException
 import json
 import os
 import sys
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 
 def send(mode, stream, env):
@@ -12,18 +12,22 @@ def send(mode, stream, env):
     if (url.scheme != "https" or not url.hostname or url.username or url.password
             or url.path != "/api/multica/chief" or url.query or url.fragment):
         raise ValueError("invalid endpoint")
-    if mode not in ("chief", "review", "open"):
+    if mode not in ("chief", "review", "open", "current"):
         raise ValueError("invalid operation")
     token = env["CHIEF_REVIEW_CALLBACK_TOKEN" if mode == "review" else "CHIEF_CALLBACK_TOKEN"]
     data = None
+    path = url.path
     if mode != "open":
         report = json.load(stream)
         if not isinstance(report, dict):
             raise ValueError("invalid report")
-        data = json.dumps(report, ensure_ascii=False).encode()
+        if mode == "current":
+            path += "?" + urlencode({key: report[key] for key in ("id", "revision", "issueId")})
+        else:
+            data = json.dumps(report, ensure_ascii=False).encode()
     client = HTTPSConnection(url.hostname, url.port, timeout=50)
     try:
-        client.request("POST" if data else "GET", url.path, data, {
+        client.request("POST" if data else "GET", path, data, {
             "Authorization": "Bearer " + token, "Content-Type": "application/json",
         })
         response = client.getresponse()
@@ -33,6 +37,10 @@ def send(mode, stream, env):
         result = json.loads(response.read())
         if mode == "open":
             return result["items"]
+        if mode == "current":
+            if result.get("current") is not True:
+                raise ValueError("inactive instruction")
+            return {"current": True}
         if result.get("accepted") is not True:
             raise ValueError("unconfirmed delivery")
         return {"accepted": True, "status": result["status"], "blocked": result["blocked"]}
