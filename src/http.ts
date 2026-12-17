@@ -6,9 +6,19 @@ import {
   findTargetMention,
   isCancelCommand,
   canCancelTask,
+  isSlackId,
   isSupportedMessage,
+  isSupportedBotMessage,
+  extractBotIdentity,
+  isValidBotMentionFields,
+  isBotMessageAdmitted,
+  isOwnerGroupWithoutSelfMention,
   type SlackMessageEvent,
 } from "./mentions.js";
+import {
+  findReleaseApproval,
+  type ReleaseApprovalMatch,
+} from "./release-approval.js";
 import {
   routeSlackThreadEvent,
   digest,
@@ -16,7 +26,11 @@ import {
   messageKey,
   type SlackThreadEvent,
 } from "./thread-router.js";
+import { assignee, threadScopeId } from "./multica-api.js";
 import { UpstashThreadStore } from "./thread-store.js";
+import { enqueue } from "./queue.js";
+import { canLogBot, acceptPersonal, tagPersonal, consumePersonal, deliverReviewOrChief, personalAdmitted } from "./chief.js";
+import { ChiefLedger } from "./chief-ledger.js";
 import { compactEvent } from "./task-presentation.js";
 
 export function json(value: unknown, status = 200): Response {
@@ -43,44 +57,177 @@ async function readBody(request: Request): Promise<string> {
 function record(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
+function isDirectMessageChannel(channelId: string): boolean {
+  return /^D[A-Z0-9]+$/u.test(channelId);
+}
+function hasBotAuthorization(body: Record<string, unknown>, botUserId: string): boolean {
+  const auths = body.authorizations;
+  if (!Array.isArray(auths)) return false;
+  return auths.some(
+    (entry) => record(entry) && entry.is_bot === true && entry.user_id === botUserId,
+  );
+}
+function routeConfig(id: "review" | "bug" | "progress", config: RelayConfig): RelayConfig | undefined {
+  if (id === "review") return config;
+  const closedBots = { allowUserProxyBots: false, userProxyAllowedSenderIds: new Set<string>(), allowAllBots: false, allowedBotIds: new Set<string>(), allowAllApps: false, allowedAppIds: new Set<string>() };
+  if (id === "progress") {
+    const progress = config.progressRoute;
+    if (!progress) return undefined;
+    const { allowedSenderIds, allowAllSenders, allowedChannelIds, allowAllChannels, slackReactionToken, ...progressApi } = progress;
+    return {
+      ...config, ...progressApi, ...closedBots,
+      allowedChannelIds, allowAllChannels,
+      slackReactionToken: slackReactionToken ?? "",
+      ...(allowAllSenders !== undefined && allowedSenderIds !== undefined
+        ? { allowedSenderIds, allowAllSenders }
+        : {}),
+      targetUserIds: new Set([progress.botUserId]), targetSubteamIds: new Set(),
+      cancelKeywords: new Set(),
+    };
+  }
+  const bug = config.bugRoute;
+  if (!bug) return undefined;
+  const { allowedSenderIds, allowAllSenders, ...bugApi } = bug;
+  return {
+    ...config,
+    ...bugApi, ...closedBots,
+    ...(allowAllSenders !== undefined && allowedSenderIds !== undefined
+      ? { allowedSenderIds, allowAllSenders }
+      : {}),
+    targetUserIds: new Set([bug.botUserId]),
+    targetSubteamIds: new Set(),
+  };
+}
+function routeTarget(config: RelayConfig): string {
+  const target = assignee(config);
+  return digest(JSON.stringify([config.multicaApiBaseUrl, config.multicaWorkspaceId,
+    config.multicaProjectId, target.type, target.id, threadScopeId(config)]));
+}
 function admitted(event: SlackThreadEvent, config: RelayConfig): boolean {
+  if (event.taskType === "release_approval") {
+    if (
+      event.teamId !== config.teamId ||
+      config.blockedChannelIds.has(event.channelId) ||
+      event.operation !== "dispatch" ||
+      event.threadTs !== event.messageTs
+    )
+      return false;
+    const current = findReleaseApproval(
+      {
+        type: "message",
+        channel: event.channelId,
+        user: event.senderUserId,
+        bot_id: event.releaseApproval.sourceBotId,
+        app_id: event.releaseApproval.sourceAppId,
+        ts: event.messageTs,
+        text: event.text,
+      },
+      config,
+    );
+    return (
+      current?.version === event.releaseApproval.version &&
+      current.prUrl === event.releaseApproval.prUrl &&
+      current.sourceAppId === event.releaseApproval.sourceAppId &&
+      current.sourceBotId === event.releaseApproval.sourceBotId
+    );
+  }
+  if (event.senderType === "bot") return isBotMessageAdmitted(event, config) || canLogBot(event, config);
+  const isDmBot =
+    isDirectMessageChannel(event.channelId) &&
+    (event.routeId === "bug" || event.routeId === "progress");
+  const mentionOk =
+    (isDmBot &&
+      event.mention?.type === "user" &&
+      config.targetUserIds.has(event.mention.id)) ||
+    !!findTargetMention(
+      event.text,
+      config.targetUserIds,
+      config.targetSubteamIds,
+    );
   return (
     event.teamId === config.teamId &&
-    (config.allowAllChannels ||
+    event.senderUserId !== undefined &&
+    (isDmBot ||
+      config.allowAllChannels ||
       config.allowedChannelIds.has(event.channelId)) &&
     !config.blockedChannelIds.has(event.channelId) &&
     (config.allowAllSenders ||
       config.allowedSenderIds.has(event.senderUserId)) &&
     !config.blockedSenderIds.has(event.senderUserId) &&
-    !!findTargetMention(
-      event.text,
-      config.targetUserIds,
-      config.targetSubteamIds,
-    )
+    mentionOk
   );
 }
 function parsedEvent(value: unknown): SlackThreadEvent {
-  if (
+  const invalidBase =
     !record(value) ||
-    ["teamId", "channelId", "senderUserId"].some(
-      (k) =>
-        typeof value[k] !== "string" ||
-        !/^[A-Z][A-Z0-9]+$/u.test(value[k] as string),
-    ) ||
+    !isSlackId(value.teamId) ||
+    !isSlackId(value.channelId) ||
     ["messageTs", "threadTs"].some(
       (k) =>
         typeof value[k] !== "string" || !/^\d+\.\d{1,6}$/u.test(value[k] as string),
     ) ||
-    typeof value.text !== "string" ||
-    (value.operation !== undefined &&
-      value.operation !== "dispatch" &&
-      value.operation !== "cancel") ||
-    !record(value.mention) ||
-    !["user", "subteam"].includes(String(value.mention.type)) ||
+    typeof value.text !== "string";
+  if (invalidBase || !record(value)) throw new Error("invalid_event");
+  if (value.routeId !== undefined || value.routeTarget !== undefined) {
+    if (!["review", "bug", "progress"].includes(String(value.routeId)) ||
+      typeof value.routeTarget !== "string" || !/^[a-f0-9]{64}$/u.test(value.routeTarget) ||
+      (value.routeId !== "review" && value.taskType === "release_approval"))
+      throw new Error("invalid_event");
+  }
+  if (value.taskType === "release_approval") {
+    const approval = value.releaseApproval;
+    if (
+      !isSlackId(value.senderUserId) ||
+      value.senderType !== undefined || value.sourceBotId !== undefined || value.sourceAppId !== undefined ||
+      value.operation !== "dispatch" || value.mention !== undefined ||
+      !record(approval) ||
+      typeof approval.version !== "string" || !/^v\d+\.\d+\.\d+$/u.test(approval.version) ||
+      typeof approval.prUrl !== "string" ||
+      !/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9]\d*$/u.test(approval.prUrl) ||
+      !isSlackId(approval.sourceAppId) || !isSlackId(approval.sourceBotId)
+    )
+      throw new Error("invalid_event");
+    return value as unknown as SlackThreadEvent;
+  }
+  const senderType = value.senderType;
+  if (
+    (senderType !== undefined && senderType !== "human" && senderType !== "bot") ||
+    (value.taskType !== undefined && !["mention_review", "bug_resolver", "progress_update"].includes(String(value.taskType))) ||
+    ((value.routeId === "bug") !== (value.taskType === "bug_resolver")) ||
+    ((value.routeId === "progress") !== (value.taskType === "progress_update")) ||
+    (value.routeId === "progress" && value.operation === "cancel") ||
+    !record(value.mention) || !["user", "subteam"].includes(String(value.mention.type)) ||
     typeof value.mention.id !== "string"
   )
     throw new Error("invalid_event");
+  if (senderType === "bot") {
+    if (!isValidBotMentionFields(value)) throw new Error("invalid_event");
+    return value as unknown as SlackThreadEvent;
+  }
+  if (
+    !isSlackId(value.senderUserId) || value.sourceBotId !== undefined || value.sourceAppId !== undefined ||
+    (value.operation !== undefined && value.operation !== "dispatch" && value.operation !== "cancel")
+  )
+    throw new Error("invalid_event");
   return value as unknown as SlackThreadEvent;
+}
+
+function releasePayload(
+  body: Record<string, unknown>,
+  event: SlackMessageEvent,
+  approval: ReleaseApprovalMatch,
+): SlackThreadEvent {
+  return parsedEvent({
+    taskType: "release_approval",
+    teamId: body.team_id,
+    channelId: event.channel,
+    messageTs: event.ts,
+    threadTs: event.ts,
+    senderUserId: event.user,
+    text: event.text,
+    operation: "dispatch",
+    releaseApproval: approval,
+  });
 }
 function reason(error: unknown): string {
   if (
@@ -130,6 +277,7 @@ export async function acceptSlack(
   request: Request,
   env: NodeJS.ProcessEnv = process.env,
   fetchImpl: typeof fetch = fetch,
+  source: "primary" | "progress" = "primary",
 ): Promise<Response> {
   const start = Date.now();
   if (request.method !== "POST")
@@ -139,6 +287,11 @@ export async function acceptSlack(
     config = loadRelayConfig(env);
   } catch {
     return json({ error: "relay_not_configured" }, 500);
+  }
+  if (source === "progress") {
+    const selected = routeConfig("progress", config);
+    if (!selected) return json({ error: "relay_not_configured" }, 500);
+    config = selected;
   }
   let raw: string;
   try {
@@ -174,25 +327,92 @@ export async function acceptSlack(
     return json({ challenge: body.challenge });
   if (
     body.type !== "event_callback" ||
-    !record(body.event) ||
-    !isSupportedMessage(body.event as SlackMessageEvent)
+    !record(body.event)
   )
     return json({ action: "ignored" });
-  const event = body.event;
-  const mention = findTargetMention(
-    event.text as string,
-    config.targetUserIds,
-    config.targetSubteamIds,
-  );
+  const event = body.event as SlackMessageEvent;
+  if (source === "primary" && config.chief) {
+    const personal = await acceptPersonal(body, body.event, config, start, fetchImpl);
+    if (personal) return personal;
+  }
+  const releaseApproval = source === "primary" ? findReleaseApproval(event, config) : undefined;
+  if (releaseApproval) {
+    let payload: SlackThreadEvent;
+    try {
+      payload = { ...releasePayload(body, event, releaseApproval), routeId: "review", routeTarget: routeTarget(config) };
+    } catch {
+      return json({ error: "invalid_event" }, 400);
+    }
+    if (!admitted(payload, config))
+      return json({ action: "ignored", reason: "not_allowed" });
+    return publish(payload, config, start, fetchImpl, body);
+  }
+  const isDm = typeof event.channel === "string" && isDirectMessageChannel(event.channel);
+  const isAuthorizedProgressDm =
+    source === "progress" &&
+    isDm &&
+    Boolean(config.progressRoute) &&
+    hasBotAuthorization(body, config.progressRoute!.botUserId);
+  const isHuman = isSupportedMessage(event);
+  const isBot = !isHuman && source === "primary" && !isDm && isSupportedBotMessage(event);
+  if (
+    (!isHuman && !isBot) ||
+    (typeof event.user === "string" &&
+      (event.user === config.bugRoute?.botUserId ||
+        event.user === config.progressRoute?.botUserId)) ||
+    (source === "progress" && event.type !== "app_mention" && !(isAuthorizedProgressDm && event.type === "message"))
+  )
+    return json({ action: "ignored" });
+  const isAuthorizedBugDm =
+    source === "primary" &&
+    isDm &&
+    Boolean(config.bugRoute) &&
+    hasBotAuthorization(body, config.bugRoute!.botUserId);
+  const routeId =
+    source === "progress"
+      ? "progress"
+      : config.bugRoute &&
+          (isDm
+            ? isAuthorizedBugDm
+            : Boolean(findTargetMention(event.text as string, new Set([config.bugRoute.botUserId]), new Set())))
+        ? "bug"
+        : "review";
+  if (isBot && routeId !== "review") return json({ action: "ignored" });
+  if (source === "primary") config = routeConfig(routeId, config)!;
+  const mention =
+    findTargetMention(
+      event.text as string,
+      config.targetUserIds,
+      config.targetSubteamIds,
+    ) ??
+    (isAuthorizedBugDm && routeId === "bug" && config.bugRoute
+      ? { type: "user" as const, id: config.bugRoute.botUserId }
+      : isAuthorizedProgressDm && routeId === "progress" && config.progressRoute
+        ? { type: "user" as const, id: config.progressRoute.botUserId }
+        : undefined);
   if (!mention) return json({ action: "ignored", reason: "not_addressed" });
+  const botIdentity = isBot ? extractBotIdentity(event) : undefined;
+  const botFields = isBot ? {
+    routeId,
+    senderType: "bot" as const,
+    ...(typeof event.user === "string" && event.user ? { senderUserId: event.user } : {}),
+    ...(botIdentity?.botId ? { sourceBotId: botIdentity.botId } : {}),
+    ...(botIdentity?.appId ? { sourceAppId: botIdentity.appId } : {}),
+    operation: "dispatch" as const,
+  } : undefined;
+  if (botFields && !isValidBotMentionFields(botFields))
+    return json({ action: "ignored", reason: "bot_not_allowed" });
   let payload: SlackThreadEvent;
   try {
     payload = parsedEvent({
+      routeId, routeTarget: routeTarget(config),
+      ...(routeId === "bug" ? { taskType: "bug_resolver" } :
+        routeId === "progress" ? { taskType: "progress_update" } : {}),
       teamId: body.team_id,
       channelId: event.channel,
       messageTs: event.ts,
       threadTs: event.thread_ts ?? event.ts,
-      senderUserId: event.user,
+      ...(botFields ?? { senderUserId: event.user }),
       text: event.text,
       mention,
       ...(event.files ? { files: event.files } : {}),
@@ -202,7 +422,15 @@ export async function acceptSlack(
   }
   payload = compactEvent(payload);
   if (!admitted(payload, config))
-    return json({ action: "ignored", reason: "not_allowed" });
+    return json({ action: "ignored", reason: isBot ? "bot_not_allowed" : "not_allowed" });
+  if (isBot) return publish(payload, config, start, fetchImpl, body);
+  if (payload.routeId !== "bug" && isOwnerGroupWithoutSelfMention(
+    payload.text,
+    payload.senderUserId,
+    config.ownerSlackUserId,
+    config.targetSubteamIds,
+  ))
+    return json({ action: "ignored", reason: "self_group_ignored" });
   payload.operation = isCancelCommand(
     payload.text,
     config.targetUserIds,
@@ -212,50 +440,24 @@ export async function acceptSlack(
     ? "cancel"
     : "dispatch";
   if (
-    payload.operation === "cancel" &&
+    payload.operation === "cancel" && payload.routeId !== "bug" &&
     !canCancelTask(payload.senderUserId, config.targetUserIds)
   )
     return json({ action: "ignored", reason: "cancel_not_allowed" });
-  try {
-    const response = await fetchImpl(
-      config.queueUrl + "/v2/publish/" + config.consumerUrl,
-      {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${config.queueToken}`,
-          "content-type": "application/json",
-          "Upstash-Deduplication-Id": digest(
-            config.consumerUrl + ":" + messageKey(payload),
-          ),
-          "Upstash-Retries": "3",
-          "Upstash-Timeout": "50s",
-          "Upstash-Flow-Control-Key": digest(
-            config.consumerUrl + ":" + threadKey(payload),
-          ),
-          "Upstash-Flow-Control-Value": "parallelism=1",
-        },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(2000),
-      },
-    );
-    if (!response.ok) throw new Error("queue_publish_failed");
-    const queued: unknown = await response.json();
-    if (!record(queued) || typeof queued.messageId !== "string")
-      throw new Error("invalid_queue_response");
-    console.info("relay_admission", {
-      eventId: digest(messageKey(payload)),
-      queueMessageId: queued.messageId,
-      durationMs: Date.now() - start,
-    });
-    return json({ action: "accepted", queueMessageId: queued.messageId });
-  } catch (error) {
-    console.warn("relay_admission", {
-      eventId: digest(messageKey(payload)),
-      reason: reason(error),
-      durationMs: Date.now() - start,
-    });
-    return json({ error: "queue_unavailable", retryable: true }, 503);
-  }
+  return publish(payload, config, start, fetchImpl, body);
+}
+
+async function publish(
+  payload: SlackThreadEvent,
+  config: RelayConfig,
+  start: number,
+  fetchImpl: typeof fetch,
+  body: Record<string, unknown>,
+): Promise<Response> {
+  const scope = payload.routeId === "progress" ? "progress:" : payload.routeId === "bug" ? "bug:" : "";
+  const data = config.chief && payload.routeId === "review" ? tagPersonal(payload, body, config) : payload;
+  return enqueue(data, (payload.routeId === "progress" ? scope : "") + messageKey(payload),
+    scope + threadKey(payload), config, start, fetchImpl, messageKey(payload));
 }
 export async function consumeQueue(
   request: Request,
@@ -292,23 +494,50 @@ export async function consumeQueue(
   }
   let event: SlackThreadEvent;
   try {
-    event = parsedEvent(JSON.parse(raw));
+    const data: unknown = JSON.parse(raw);
+    if (record(data) && data.routeId === "chief") return consumePersonal(data, config, fetchImpl);
+    event = parsedEvent(data);
+    if (!personalAdmitted(event, config)) return json({ action: "ignored", reason: "route_changed" });
   } catch {
     return consumerFailure("invalid_event");
   }
+  const primary = config;
+  if (event.routeId) {
+    const selected = routeConfig(event.routeId, config);
+    if (!selected || event.routeTarget !== routeTarget(selected))
+      return json({ action: "ignored", reason: "route_changed" });
+    config = selected;
+  }
   if (!admitted(event, config))
     return json({ action: "ignored", reason: "policy_changed" });
-  // 新消息保留入队时的指令分类，配置变更不能把排队中的取消变成启动任务。
-  event.operation ??= isCancelCommand(
-    event.text,
-    config.targetUserIds,
-    config.targetSubteamIds,
-    config.cancelKeywords,
-  )
-    ? "cancel"
-    : "dispatch";
   if (
-    event.operation === "cancel" &&
+    event.routeId !== "bug" &&
+    event.taskType !== "release_approval" &&
+    event.senderType !== "bot" &&
+    isOwnerGroupWithoutSelfMention(
+      event.text,
+      event.senderUserId,
+      config.ownerSlackUserId,
+      config.targetSubteamIds,
+    )
+  )
+    return json({ action: "ignored", reason: "self_group_ignored" });
+  // 新消息保留入队时的指令分类，配置变更不能把排队中的取消变成启动任务。
+  if (event.taskType !== "release_approval")
+    event.operation =
+      event.senderType === "bot"
+        ? "dispatch"
+        : (event.operation ??
+          (isCancelCommand(
+            event.text,
+            config.targetUserIds,
+            config.targetSubteamIds,
+            config.cancelKeywords,
+          )
+            ? "cancel"
+            : "dispatch"));
+  if (
+    event.operation === "cancel" && event.routeId !== "bug" &&
     !canCancelTask(event.senderUserId, config.targetUserIds)
   )
     return json({ action: "ignored", reason: "cancel_not_allowed" });
@@ -322,18 +551,33 @@ export async function consumeQueue(
     });
   };
   try {
-    const result = await routeSlackThreadEvent(
+    // Owner cancellation also supersedes earlier Chief commands, even when no Bug run exists.
+    if (primary.chief && event.routeId === "bug" && event.operation === "cancel" &&
+        event.senderUserId === primary.ownerSlackUserId && /^[CG]/u.test(event.channelId)) {
+      await ChiefLedger.connect(primary, boundedFetch).claimOwnerMessage({ ...event, id: "cancel" }, event.messageTs);
+    }
+    const dispatch = () => routeSlackThreadEvent(
       event,
       {
         ...config,
+        slackBotUserId:
+          event.routeId === "bug"
+            ? config.bugRoute?.botUserId
+            : event.routeId === "progress"
+              ? config.progressRoute?.botUserId
+              : undefined,
         store: new UpstashThreadStore(
           config.kvRestApiUrl,
           config.kvRestApiToken,
           boundedFetch,
+          // Release remains bounded to 2s even after the dispatch deadline expires.
+          fetchImpl,
         ),
       },
       boundedFetch,
     );
+    const result = config.chief && (!event.routeId || event.routeId === "review")
+      ? await deliverReviewOrChief(event, config, boundedFetch, dispatch) : await dispatch();
     console.info("relay_dispatch", {
       ...result,
       eventId: digest(messageKey(event)),
