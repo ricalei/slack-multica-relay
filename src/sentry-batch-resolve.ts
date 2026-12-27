@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { digest, enqueueSentryBatchResolve, type QueueTarget } from "./queue.js";
+import { digest, enqueue, type QueueTarget } from "./queue.js";
 import {
   escapeSlackMrkdwn, loadSentryActionRuntime, slackApi, syncMulticaClosed, type SentryActionRuntime,
 } from "./sentry-action.js";
@@ -81,6 +81,13 @@ function loadQueueTarget(env: NodeJS.ProcessEnv): QueueTarget | undefined {
   const consumerUrl = sanitizeBaseUrl(env.RELAY_CONSUMER_URL, () => true);
   const queueToken = env.QSTASH_TOKEN?.trim();
   if (queueUrl && consumerUrl && queueToken) return { queueUrl, consumerUrl, queueToken };
+}
+
+function enqueueSentryBatchResolve(
+  task: SentryBatchTask, config: QueueTarget, fetchImpl: typeof fetch,
+): Promise<Response> {
+  const scope = ['sentry_batch_resolve', task.teamId, task.channelId, task.sourceMessageTs, task.clickerId].join(":");
+  return enqueue(task, task.id, scope, config, Date.now(), fetchImpl, task.id, AbortSignal.timeout(950));
 }
 
 function batchLock(org: string, context: BatchContext): string {

@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
-import type { SlackThreadEvent } from "./thread-router.js";
+import type { SlackThreadEvent } from "./thread-contract.js";
 import type { SlackReplyContext } from "./multica-api.js";
 import type { DmFollowupBinding } from "./dm-followup.js";
 

@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { verifySlackSignature } from "./signature.js";
 import { getDutyIssue, type ApiConfig } from "./multica-api.js";
-import { enqueueDmCardEnrich, type QueueTarget } from "./queue.js";
+import { enqueueDmCardEnrich } from "./queue.js";
+import type { DmCardStatus, DmFollowupBinding, DmFollowupRuntime } from "./dm-followup-contract.js";
+export type { DmFollowupBinding, DmFollowupRuntime } from "./dm-followup-contract.js";
 import { extractIssueDescriptionSummary } from "./dm-summary.js";
 export { extractIssueDescriptionSummary, extractLatestCommentSummary } from "./dm-summary.js";
 import { UpstashThreadStore, type ThreadStore } from "./thread-store.js";
@@ -12,7 +14,6 @@ import {
   escapeMrkdwn,
   handleDmCardAction,
   loadDmFollowers,
-  type DmCardStatus,
 } from "./dm-followup-card.js";
 
 export { DM_CARD_ACTION_PREFIX, buildDmFollowupCard, cleanFollowupTitle, setDmThreadThinkingStatus, updateDmFollowupCardVisual, type DmCardStatus } from "./dm-followup-card.js";
@@ -36,41 +37,6 @@ const TS_RE = /^\d+\.\d{1,6}$/u;
 const SLACK_TEAM_ID_RE = /^[TE][A-Z0-9]+$/u;
 const SOURCE_PERMALINK_RE = /^https:\/\/[a-z0-9-]+\.slack\.com\/archives\/[CG][A-Z0-9]+\/p\d+(?:\?thread_ts=\d+\.\d{1,6}&cid=[CG][A-Z0-9]+)?$/u;
 const RESPONSE_URL_RE = /^https:\/\/hooks\.slack\.com\/actions\/[\w-]+\/[\w-]+\/[\w-]+$/u;
-
-export interface DmFollowupBinding {
-  teamId: string;
-  dmChannelId: string;
-  dmMessageTs: string;
-  clickerId: string;
-  multicaIssueId: string;
-  identifier: string;
-  title: string;
-  summary?: string;
-  status?: string;
-  cardStatus?: DmCardStatus;
-  sourceChannelId?: string;
-  sourceThreadTs?: string;
-  sourceMessageTs?: string;
-  sourcePermalink?: string;
-  createdAt: string;
-}
-
-export interface DmFollowupRuntime {
-  signingSecrets: string[];
-  botToken: string;
-  teamId?: string;
-  allowedSenderIds: Set<string>;
-  allowAllSenders: boolean;
-  blockedSenderIds: Set<string>;
-  allowedChannelIds: Set<string>;
-  allowAllChannels: boolean;
-  blockedChannelIds: Set<string>;
-  workspaceUrl: string;
-  multica?: ApiConfig;
-  queue?: QueueTarget;
-  store?: ThreadStore;
-  fetchImpl: typeof fetch;
-}
 
 interface SlackActionPayload {
   type?: string;

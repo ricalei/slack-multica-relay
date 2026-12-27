@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { parseDigestModalMeta, refreshDigestModal, type DigestModalMeta } from "./digest-modal-view.js";
-import { applyEphemeralPanelUpdate, parsePanelActionBlockId } from "./digest-panel-store.js";
+import { updateEphemeralActionMessage } from "./slack-ephemeral.js";
 import { verifySlackSignature } from "./signature.js";
 import { UpstashThreadStore, type ThreadStore } from "./thread-store.js";
 import {
@@ -57,11 +56,9 @@ interface SlackSelectPayload {
   response_url?: string;
   container?: { is_ephemeral?: boolean; thread_ts?: string; message_ts?: string };
   message?: { ts?: string; thread_ts?: string; text?: string; blocks?: unknown[] };
-  view?: { id?: string; callback_id?: string; private_metadata?: string };
   actions?: Array<{
     type?: string;
     action_id?: string;
-    block_id?: string;
     value?: string;
     selected_option?: { value?: string };
   }>;
@@ -215,11 +212,10 @@ async function replyNotice(
   runtime: SentryActionRuntime,
   responseUrl: string | undefined,
   text: string,
-  modalCtx?: DigestModalMeta | null,
   threadCtx?: { channelId?: string; userId?: string; threadTs?: string },
   timeoutMs = 1_500,
 ): Promise<Response> {
-  if (!modalCtx && threadCtx?.channelId && threadCtx.userId && threadCtx.threadTs) {
+  if (threadCtx?.channelId && threadCtx.userId && threadCtx.threadTs) {
     try {
       await slackApi(runtime, "chat.postEphemeral", {
         channel: threadCtx.channelId, user: threadCtx.userId, thread_ts: threadCtx.threadTs, text,
@@ -235,11 +231,6 @@ async function replyNotice(
       body: JSON.stringify({ response_type: "ephemeral", replace_original: false, text }),
       signal: AbortSignal.timeout(timeoutMs),
     }).catch((err) => console.warn("[sentry-action] ephemeral_failed", err));
-  } else if (modalCtx) {
-    await refreshDigestModal({
-      store: runtime.store, botToken: runtime.botToken, fetchImpl: runtime.fetchImpl,
-      meta: modalCtx, sentryOrg: runtime.sentryOrg, notice: `ℹ️ ${text}`, timeoutMs,
-    }).catch((err) => console.warn("[sentry-action] modal_notice_failed", err));
   }
   return new Response("", { status: 200 });
 }
@@ -327,15 +318,13 @@ export async function routeSentryActionInteractivity(
   if (payload.team?.id !== runtime.teamId) {
     return Response.json({ error: "team_mismatch" }, { status: 403 });
   }
-  const modalCtx = parseDigestModalMeta(payload.view);
   const clickerId = payload.user?.id ?? "";
-  const sourceChannelId = payload.channel?.id || modalCtx?.channelId;
-  const panelCtx = parsePanelActionBlockId(action?.block_id);
+  const sourceChannelId = payload.channel?.id;
   const noticeThreadTs = payload.message?.thread_ts || payload.container?.thread_ts;
   const noticeCtx = { channelId: sourceChannelId, userId: clickerId, threadTs: noticeThreadTs };
-  const reply = (text: string) => replyNotice(runtime, payload.response_url, text, modalCtx, noticeCtx);
+  const reply = (text: string) => replyNotice(runtime, payload.response_url, text, noticeCtx);
   if (!clickerId || !runtime.allowedSenderIds.has(clickerId) || runtime.blockedSenderIds.has(clickerId)) {
-    return replyNotice(runtime, payload.response_url, "无权执行 Sentry 状态处置，请联系 FinTech 值守管理员。", undefined, noticeCtx);
+    return replyNotice(runtime, payload.response_url, "无权执行 Sentry 状态处置，请联系 FinTech 值守管理员。", noticeCtx);
   }
   if (runtime.allowedChannelIds && (!sourceChannelId || !runtime.allowedChannelIds.has(sourceChannelId))) {
     return reply("当前频道未开启 Sentry 快捷处置权限。");
@@ -359,16 +348,10 @@ export async function routeSentryActionInteractivity(
   const isEphemeral = Boolean(payload.container?.is_ephemeral);
   const sourceMessageTs = payload.message?.ts ?? payload.container?.message_ts;
   const sourceThreadTs =
-    modalCtx?.receiptThreadTs ||
-    panelCtx?.receiptThreadTs ||
     payload.container?.thread_ts ||
     payload.message?.thread_ts ||
     (isEphemeral ? undefined : sourceMessageTs);
-  const dedupScopeTs = modalCtx
-    ? (modalCtx.receiptThreadTs ?? modalCtx.snapshotId)
-    : isEphemeral
-      ? (sourceThreadTs ?? sourceMessageTs ?? "nomsg")
-      : (sourceMessageTs ?? "nomsg");
+  const dedupScopeTs = isEphemeral ? (sourceThreadTs ?? sourceMessageTs ?? "nomsg") : (sourceMessageTs ?? "nomsg");
   const doneKey = `sentry_action_done:${runtime.sentryOrg}:${sentryId}:${dedupScopeTs}`;
   const lockKey = `sentry_action_lock:${runtime.sentryOrg}:${sentryId}`;
   const lockOwner = `${clickerId}:${randomUUID()}`;
@@ -376,15 +359,6 @@ export async function routeSentryActionInteractivity(
   try {
     const prevOp = await runtime.store.get(doneKey);
     if (prevOp) {
-      if (modalCtx && !payload.response_url && Object.hasOwn(OP_SPECS, prevOp)) {
-        const doneOp = prevOp as SentryActionOp;
-        await refreshDigestModal({
-          store: runtime.store, botToken: runtime.botToken, fetchImpl: runtime.fetchImpl, meta: modalCtx,
-          sentryOrg: runtime.sentryOrg, notice: "ℹ️ 该消息上的此 Issue 已完成处置，无需重复提交。",
-          updater: (it) => { if (it.sentryId !== sentryId) return false; it.sentryDoneText = OP_SPECS[doneOp].doneButtonText; it.sentryDoneOp = doneOp; return true; },
-        }).catch(() => {});
-        return new Response("", { status: 200 });
-      }
       return reply("该消息上的此 Issue 已完成处置，无需重复提交。");
     }
     if (!(await runtime.store.setIfAbsent(lockKey, lockOwner, LOCK_TTL_SECONDS))) {
@@ -445,24 +419,11 @@ export async function routeSentryActionInteractivity(
         ).catch((err) => console.warn("[sentry-action] receipt_failed", err)),
       );
     }
-    if (modalCtx) {
+    if (isEphemeral) {
       followups.push(
-        refreshDigestModal({
-          store: runtime.store, botToken: runtime.botToken, fetchImpl: runtime.fetchImpl, meta: modalCtx,
-          sentryOrg: runtime.sentryOrg, notice: receipt, timeoutMs: followupTimeout,
-          updater: (it) => {
-            if (it.sentryId !== sentryId) return false;
-            it.sentryDoneText = OP_SPECS[op].doneButtonText;
-            it.sentryDoneOp = op;
-            return true;
-          },
-        }).catch((err) => console.warn("[sentry-action] modal_update_failed", err)),
-      );
-    } else if (isEphemeral) {
-      followups.push(
-        applyEphemeralPanelUpdate({
-          store: runtime.store, fetchImpl: runtime.fetchImpl, responseUrl: payload.response_url,
-          blockId: action?.block_id, messageBlocks: payload.message?.blocks,
+        updateEphemeralActionMessage({
+          fetchImpl: runtime.fetchImpl, responseUrl: payload.response_url,
+          messageBlocks: payload.message?.blocks,
           transform: (blocks) => replaceSentrySelectWithDone(blocks, actionId, sentryId, op),
           fallbackText: payload.message?.text ?? receipt, timeoutMs: followupTimeout,
         }).catch((err) => console.warn("[sentry-action] ephemeral_update_failed", err)),

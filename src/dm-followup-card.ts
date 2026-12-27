@@ -1,8 +1,8 @@
-import type { DmFollowupBinding, DmFollowupRuntime } from "./dm-followup.js";
+import type { DmCardStatus, DmFollowupBinding, DmFollowupRuntime } from "./dm-followup-contract.js";
 import type { ThreadStore } from "./thread-store.js";
 
 export const DM_CARD_ACTION_PREFIX = "fintech_dm_card";
-export type DmCardStatus = "following" | "thinking" | "done" | "archived";
+export type { DmCardStatus } from "./dm-followup-contract.js";
 
 const DEFAULT_MULTICA_WEB_BASE = "https://multica.devops.moego.dev/finance/issues";
 const DM_THREAD_TTL_SECONDS = 90 * 24 * 60 * 60;

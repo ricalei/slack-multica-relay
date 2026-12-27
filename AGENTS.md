@@ -4,6 +4,16 @@
 > - 本目录（`/Users/ricalei/project/slack-multica-relay-next`）是 Vercel 生产 `slack-multica-relay-fawn.vercel.app` 的**唯一部署源**（`--scope rn-jyw-vaajx`），严禁从老目录 `slack-multica-relay` 部署。
 > - 凡涉及路由/权限/私聊/交互回调改动：**改前先给 ≤5 行方案与影响面确认；改后先跑 `pnpm lint && npx vitest run` 并通过 `invoke_subagent`（`TypeName="research"`）拉起全新只读子 Agent 基于 `git diff` 做对抗审查，汇报 `P0/P1` 结论、清零 `P0` 且获用户授权后再 `vercel deploy --prod`**。
 
+## 防膨胀护栏
+
+1. 保持 `src/` 和 `api/` 依赖无环。检查覆盖静态导入、重导出、类型导入和字面量动态导入。
+2. 新增函数和方法最多 100 行，新增模块最多 500 行。历史函数、核心文件及 `scripts/duty-board.py` 的冻结上限只减不增。
+3. 脱敏、锁、传输和长度预算统一复用各自的现有实现，禁止新增平行实现。
+4. 禁止新增正则反解析本仓自产 Markdown。与 `fintech-daily-duty` 共享的 Slack `action_id` 和载荷契约必须双仓共同核对和更新。
+5. 替代即退役。新实现生效时同步删除旧实现与孤立旧单测。
+
+运行 `npm run check:arch` 检查依赖、入口可达性、长度预算及疑似无引用导出。`npm test` 同步执行架构检查。
+
 ## 项目规则与智能体规则的适用范围
 
 - 本文件约束本仓库维护与 Multica 操作，不是所有智能体共用的运行 Prompt。Relay 负责事件准入、投递、任务映射与恢复；具体业务流程由目标智能体自己的 instructions 和 Skills 决定。

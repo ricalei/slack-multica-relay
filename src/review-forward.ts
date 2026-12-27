@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { parseDigestModalMeta, refreshDigestModal, type DigestModalMeta } from "./digest-modal-view.js";
-import { applyEphemeralPanelUpdate, parsePanelActionBlockId } from "./digest-panel-store.js";
+import { updateEphemeralActionMessage } from "./slack-ephemeral.js";
 import { verifySlackSignature } from "./signature.js";
 import { UpstashThreadStore, type ThreadStore } from "./thread-store.js";
 import {
@@ -23,12 +22,10 @@ const DEFAULT_CHANNEL_ID = "C09QB3843DG";
 const DEFAULT_SUBTEAM_ID = "S072KGYD1AB";
 const DEFAULT_SUBTEAM_HANDLE = "fintech-front-end";
 const DEFAULT_WORKSPACE_URL = "https://moegoworkspace.slack.com";
-const DEFAULT_SENTRY_ORG = "moego-ey";
 const DEDUP_TTL_SECONDS = 7 * 24 * 60 * 60;
 const MAX_BODY_BYTES = 256 * 1024;
 const SLACK_USER_ID_RE = /^[UW][A-Z0-9]+$/u;
 const CHANNEL_ID_RE = /^[CG][A-Z0-9]+$/u;
-const ORG_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
 const RESPONSE_URL_RE = /^https:\/\/hooks\.slack\.com\/actions\/[\w-]+\/[\w-]+\/[\w-]+$/u;
 
 export interface ReviewForwardRuntime {
@@ -38,7 +35,6 @@ export interface ReviewForwardRuntime {
   allowedSenderIds?: Set<string>;
   blockedSenderIds?: Set<string>;
   allowedChannelIds?: Set<string>;
-  sentryOrg?: string;
   targetChannelId: string;
   subteamId: string;
   subteamHandle: string;
@@ -62,10 +58,8 @@ interface SlackBlockActionPayload {
     text?: string;
     blocks?: unknown[];
   };
-  view?: { id?: string; callback_id?: string; private_metadata?: string };
   actions?: Array<{
     action_id?: string;
-    block_id?: string;
     value?: string;
   }>;
 }
@@ -121,7 +115,6 @@ export function loadReviewForwardRuntime(
   const allowedChannelIds = rawChannels
     ? new Set(rawChannels.split(",").map((c) => c.trim()).filter((c) => CHANNEL_ID_RE.test(c)))
     : undefined;
-  const rawOrg = firstNonEmpty(env.SENTRY_ORG, DEFAULT_SENTRY_ORG);
   const kvUrl = (env.KV_REST_API_URL ?? "").trim();
   const kvToken = (env.KV_REST_API_TOKEN ?? "").trim();
   const store =
@@ -135,7 +128,6 @@ export function loadReviewForwardRuntime(
     allowedSenderIds: parseAllowedSenders(env),
     blockedSenderIds: parseExplicitUserIds(env.SLACK_BLOCKED_SENDER_IDS),
     allowedChannelIds,
-    sentryOrg: ORG_SLUG_RE.test(rawOrg) ? rawOrg : DEFAULT_SENTRY_ORG,
     targetChannelId: firstNonEmpty(env.REVIEW_FORWARD_CHANNEL_ID, DEFAULT_CHANNEL_ID),
     subteamId: firstNonEmpty(env.REVIEW_FORWARD_SUBTEAM_ID, DEFAULT_SUBTEAM_ID),
     subteamHandle: firstNonEmpty(env.REVIEW_FORWARD_SUBTEAM_HANDLE, DEFAULT_SUBTEAM_HANDLE),
@@ -176,10 +168,9 @@ async function sendNotice(
   runtime: ReviewForwardRuntime,
   responseUrl: string | undefined,
   text: string,
-  modalCtx?: DigestModalMeta | null,
   threadCtx?: { channelId?: string; userId?: string; threadTs?: string; direct?: boolean },
 ): Promise<void> {
-  if (!modalCtx && threadCtx?.channelId && threadCtx.userId && (threadCtx.threadTs || threadCtx.direct)) {
+  if (threadCtx?.channelId && threadCtx.userId && (threadCtx.threadTs || threadCtx.direct)) {
     try {
       await slackApi(
         runtime,
@@ -209,18 +200,6 @@ async function sendNotice(
     }).then((response) => {
       if (!response.ok) console.warn("[review-forward] ephemeral_http_failed", response.status);
     }).catch((err) => console.warn("[review-forward] ephemeral_failed", err));
-    return;
-  }
-  if (modalCtx) {
-    await refreshDigestModal({
-      store: runtime.store,
-      botToken: runtime.botToken,
-      fetchImpl: runtime.fetchImpl,
-      meta: modalCtx,
-      sentryOrg: runtime.sentryOrg,
-      notice: `ℹ️ ${text}`,
-      timeoutMs: 2_000,
-    }).catch((err) => console.warn("[review-forward] modal_notice_failed", err));
   }
 }
 
@@ -287,7 +266,6 @@ export async function acceptSlackInteractivity(
     return new Response("", { status: 200 });
   }
 
-  const modalCtx = parseDigestModalMeta(payload.view);
   const action = payload.actions[0]!;
   const actionId = action.action_id ?? "";
   const isDone = actionId.startsWith(REVIEW_FORWARD_DONE_PREFIX);
@@ -296,29 +274,28 @@ export async function acceptSlackInteractivity(
   }
 
   const clickerId = payload.user?.id;
-  const sourceChannelId = payload.channel?.id || modalCtx?.channelId;
-  const panelCtx = parsePanelActionBlockId(action?.block_id);
+  const sourceChannelId = payload.channel?.id;
   const noticeThreadTs = payload.message?.thread_ts || payload.container?.thread_ts;
   const noticeCtx = { channelId: sourceChannelId, userId: clickerId, threadTs: noticeThreadTs };
   if (
     (runtime.allowedSenderIds && (!clickerId || !runtime.allowedSenderIds.has(clickerId))) ||
     (clickerId && runtime.blockedSenderIds?.has(clickerId))
   ) {
-    await sendNotice(runtime, payload.response_url, "无权执行转发操作，请联系 FinTech 值守管理员。", undefined, noticeCtx);
+    await sendNotice(runtime, payload.response_url, "无权执行转发操作，请联系 FinTech 值守管理员。", noticeCtx);
     return new Response("", { status: 200 });
   }
   if (runtime.allowedChannelIds && (!sourceChannelId || !runtime.allowedChannelIds.has(sourceChannelId))) {
-    await sendNotice(runtime, payload.response_url, "当前频道未开启转发 PR 权限。", modalCtx, noticeCtx);
+    await sendNotice(runtime, payload.response_url, "当前频道未开启转发 PR 权限。", noticeCtx);
     return new Response("", { status: 200 });
   }
   if (isDone) {
-    await sendNotice(runtime, payload.response_url, "该 PR 已转发至 #fintech-eng，无需重复发送。", modalCtx, noticeCtx);
+    await sendNotice(runtime, payload.response_url, "该 PR 已转发至 #fintech-eng，无需重复发送。", noticeCtx);
     return new Response("", { status: 200 });
   }
 
   const batch = parseReviewForwardBatch(action.value);
   if (!batch) {
-    await sendNotice(runtime, payload.response_url, "仅支持转发 MoeGolibrary 仓库的合法 PR 及受支持的评审组。", modalCtx, noticeCtx);
+    await sendNotice(runtime, payload.response_url, "仅支持转发 MoeGolibrary 仓库的合法 PR 及受支持的评审组。", noticeCtx);
     return new Response("", { status: 200 });
   }
 
@@ -342,7 +319,7 @@ export async function acceptSlackInteractivity(
     await Promise.allSettled(
       batch.prs.map((pr) => runtime.store!.releaseIfOwner(`${dedupPrefix}${pr.pr_url}`, lockOwner)),
     );
-    await sendNotice(runtime, payload.response_url, "去重存储暂时不可用，请稍后重试。", modalCtx, noticeCtx);
+    await sendNotice(runtime, payload.response_url, "去重存储暂时不可用，请稍后重试。", noticeCtx);
     return new Response("", { status: 200 });
   }
   for (const s of settled) {
@@ -354,27 +331,10 @@ export async function acceptSlackInteractivity(
 
   const isBatchAction = batch.prs.length > 1;
   const doneLabel = isBatchAction ? `✅ 已转发 ${batch.prs.length} 个 PR` : `✅ 已转发 PR #${batch.prs[0]!.pr_num}`;
-  const prKeySet = new Set(batch.prs.map((p) => `${p.pr_repo}:${p.pr_num}`));
 
   if (acquiredLocks.length === 0) {
     const label = batch.prs.length === 1 ? `PR #${batch.prs[0]!.pr_num}` : `这 ${batch.prs.length} 个 PR`;
-    if (modalCtx && !payload.response_url) {
-      await refreshDigestModal({
-        store: runtime.store,
-        botToken: runtime.botToken,
-        fetchImpl: runtime.fetchImpl,
-        meta: modalCtx,
-        sentryOrg: runtime.sentryOrg,
-        notice: `ℹ️ ${label} 已转发至 #fintech-eng，无需重复发送。`,
-        updater: (it) => {
-          if (!it.prs.some((p) => prKeySet.has(`${p.repo}:${p.num}`))) return false;
-          it.prDoneText = doneLabel;
-          return true;
-        },
-      }).catch((err) => console.warn("[review-forward] modal_dedup_update_failed", err));
-    } else {
-      await sendNotice(runtime, payload.response_url, `${label} 已转发至 #fintech-eng，无需重复发送。`, modalCtx, noticeCtx);
-    }
+    await sendNotice(runtime, payload.response_url, `${label} 已转发至 #fintech-eng，无需重复发送。`, noticeCtx);
     return new Response("", { status: 200 });
   }
 
@@ -404,7 +364,6 @@ export async function acceptSlackInteractivity(
       runtime,
       payload.response_url,
       `转发失败（${err instanceof Error ? err.message : "unknown"}），请稍后重试。`,
-      modalCtx,
       noticeCtx,
     );
     return new Response("", { status: 200 });
@@ -416,8 +375,6 @@ export async function acceptSlackInteractivity(
   const isEphemeral = Boolean(payload.container?.is_ephemeral);
   const sourceMessageTs = payload.message?.ts ?? payload.container?.message_ts;
   const sourceThreadTs =
-    modalCtx?.receiptThreadTs ||
-    panelCtx?.receiptThreadTs ||
     payload.container?.thread_ts ||
     payload.message?.thread_ts ||
     (isEphemeral ? undefined : sourceMessageTs);
@@ -438,7 +395,7 @@ export async function acceptSlackInteractivity(
   const receiptText = `✅ ${who}已将 ${prLinks} 转发至 <#${runtime.targetChannelId}> 请 \`@${targetGroup.subteamHandle}\` Review${skipNote}${linkPart}`;
 
   const followups: Array<Promise<unknown>> = [];
-  if ((modalCtx || isEphemeral) && sourceChannelId && sourceThreadTs) {
+  if (isEphemeral && sourceChannelId && sourceThreadTs) {
     followups.push(
       slackApi(runtime, "chat.postMessage", {
         channel: sourceChannelId,
@@ -452,29 +409,11 @@ export async function acceptSlackInteractivity(
   const fallbackUpdateText = isBatchAction
     ? `已转发 ${batch.prs.length} 个 PR`
     : `PR #${batch.prs[0]!.pr_num} 已转发`;
-  if (modalCtx) {
+  if (isEphemeral) {
     followups.push(
-      refreshDigestModal({
-        store: runtime.store,
-        botToken: runtime.botToken,
-        fetchImpl: runtime.fetchImpl,
-        meta: modalCtx,
-        sentryOrg: runtime.sentryOrg,
-        notice: receiptText,
-        updater: (it) => {
-          if (!it.prs.some((p) => prKeySet.has(`${p.repo}:${p.num}`))) return false;
-          it.prDoneText = doneLabel;
-          return true;
-        },
-      }).catch((err) => console.warn("[review-forward] modal_update_failed", err)),
-    );
-  } else if (isEphemeral) {
-    followups.push(
-      applyEphemeralPanelUpdate({
-        store: runtime.store,
+      updateEphemeralActionMessage({
         fetchImpl: runtime.fetchImpl,
         responseUrl: payload.response_url,
-        blockId: action?.block_id,
         messageBlocks: payload.message?.blocks,
         transform: transformBlocks,
         fallbackText: payload.message?.text ?? fallbackUpdateText,
@@ -482,7 +421,7 @@ export async function acceptSlackInteractivity(
     );
   } else {
     const privateReceipt = `✅ ${prLinks} 已转发至 <#${runtime.targetChannelId}> 请 \`@${targetGroup.subteamHandle}\` Review${skipNote}${linkPart}`;
-    followups.push(sendNotice(runtime, payload.response_url, privateReceipt, undefined, { ...noticeCtx, direct: true }));
+    followups.push(sendNotice(runtime, payload.response_url, privateReceipt, { ...noticeCtx, direct: true }));
     if (sourceChannelId && sourceMessageTs && transformBlocks(payload.message?.blocks)) {
       followups.push(
         updateForwardButton(runtime, sourceChannelId, sourceMessageTs, noticeThreadTs, transformBlocks, fallbackUpdateText)

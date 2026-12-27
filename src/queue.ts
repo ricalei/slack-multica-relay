@@ -1,7 +1,5 @@
 import { createHash } from "node:crypto";
-import type { SentryBatchTask } from "./sentry-batch-resolve.js";
 import type { RelayConfig } from "./config.js";
-import type { DmFollowupBinding, DmFollowupRuntime } from "./dm-followup.js";
 
 export function digest(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -55,7 +53,11 @@ export async function enqueue(
   }
 }
 
-export async function enqueueDmCardEnrich(runtime: DmFollowupRuntime, binding: DmFollowupBinding, deadline: number) {
+export async function enqueueDmCardEnrich(
+  runtime: { queue?: QueueTarget; fetchImpl: typeof fetch },
+  binding: { teamId: string; dmChannelId: string; dmMessageTs: string; clickerId: string; multicaIssueId: string },
+  deadline: number,
+) {
   const start = Date.now(), budget = Math.min(450, deadline - start);
   if (!runtime.queue || budget < 300) return;
   const { teamId, dmChannelId, dmMessageTs, clickerId, multicaIssueId } = binding;
@@ -76,11 +78,4 @@ export async function enqueueDmCardEnrich(runtime: DmFollowupRuntime, binding: D
   } finally {
     clearTimeout(timer);
   }
-}
-
-export function enqueueSentryBatchResolve(
-  task: SentryBatchTask, config: QueueTarget, fetchImpl: typeof fetch,
-): Promise<Response> {
-  const scope = ['sentry_batch_resolve', task.teamId, task.channelId, task.sourceMessageTs, task.clickerId].join(":");
-  return enqueue(task, task.id, scope, config, Date.now(), fetchImpl, task.id, AbortSignal.timeout(950));
 }
