@@ -177,7 +177,9 @@ function readConfig(path) {
 function main() {
   const src = filesIn("src");
   const api = filesIn("api");
-  const entries = new Set([...api, ...filesIn("cloud-functions"), ...filesIn("scripts")]);
+  const cloudFunctions = filesIn("cloud-functions");
+  const handlerFiles = new Set([...api, ...cloudFunctions]);
+  const entries = new Set([...handlerFiles, ...filesIn("scripts")]);
   const worker = readConfig("wrangler.jsonc").main;
   if (worker) entries.add(resolve(ROOT, worker));
   const config = ts.parseJsonConfigFileContent(readConfig("tsconfig.json"), ts.sys, ROOT);
@@ -203,7 +205,7 @@ function main() {
   }
   for (const file of src) {
     for (const dependency of graph.get(file)) {
-      if (api.includes(dependency)) violations.push(`Reverse import: ${relative(ROOT, file)} -> ${relative(ROOT, dependency)}`);
+      if (handlerFiles.has(dependency)) violations.push(`Reverse import: ${relative(ROOT, file)} -> ${relative(ROOT, dependency)}`);
     }
   }
   const findings = unusedExports(program, src.filter((file) => !entries.has(file)).map((file) => sources.get(file)));

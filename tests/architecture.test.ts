@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -21,6 +22,14 @@ function walkTsFiles(dir: string): string[] {
 }
 
 describe("architecture guardrails", () => {
+  it("enforces import cycles, entry reachability, length budgets and layer direction", () => {
+    const result = spawnSync(process.execPath, [join(ROOT, "scripts/check-arch.mjs")], {
+      cwd: ROOT, encoding: "utf8", timeout: 10_000,
+    });
+    if (result.error) throw result.error;
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+  }, 15_000);
+
   it("forbids hardcoded secret token prefixes in src/ and api/", () => {
     const files = [...walkTsFiles(join(ROOT, "src")), ...walkTsFiles(join(ROOT, "api"))];
     const violations: string[] = [];

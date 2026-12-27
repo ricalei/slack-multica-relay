@@ -2,7 +2,7 @@
 
 > **生产部署唯一真源与审查门禁**：
 > - 本目录（`/Users/ricalei/project/slack-multica-relay-next`）是 Vercel 生产 `slack-multica-relay-fawn.vercel.app` 的**唯一部署源**（`--scope rn-jyw-vaajx`），严禁从老目录 `slack-multica-relay` 部署。
-> - 凡涉及路由/权限/私聊/交互回调改动：**改前先给 ≤5 行方案与影响面确认；改后先跑 `pnpm lint && npx vitest run` 并通过 `invoke_subagent`（`TypeName="research"`）拉起全新只读子 Agent 基于 `git diff` 做对抗审查，汇报 `P0/P1` 结论、清零 `P0` 且获用户授权后再 `vercel deploy --prod`**。
+> - 凡涉及路由/权限/私聊/交互回调改动：**改前先给 ≤5 行方案与影响面确认；改后先跑 `pnpm lint && npm test` 并通过 `invoke_subagent`（`TypeName="research"`）拉起全新只读子 Agent 基于 `git diff` 做对抗审查，汇报 `P0/P1` 结论、清零 `P0` 且获用户授权后再 `vercel deploy --prod`**。
 
 ## 防膨胀护栏
 
