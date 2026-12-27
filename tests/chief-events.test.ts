@@ -922,4 +922,180 @@ describe("Chief queue recovery across operations", () => {
       expect(f.issues).toHaveLength(1);
     }
   });
+
+  it("logs sanitized slack_read_failed when reactions.get fails during thread lookup", async () => {
+    const f = fixture();
+    f.state.reactionsGetError = "missing_scope";
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await f.admit({ ...mention, ts: "102.001", thread_ts: "100.001", text: "<!subteam^S1> help cc again" });
+      await f.consume();
+      expect(warn).toHaveBeenCalledWith("slack_read_failed", { method: "reactions.get", error: "missing_scope" });
+      expect(f.issues[0].assignee_id).toBe("chief");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("routes an explicitly allowlisted progress bot PR forward to Router and records thread review context", async () => {
+    const f = fixture({
+      SLACK_PROGRESS_BOT_USER_ID: "UPROG",
+      SLACK_PROGRESS_SIGNING_SECRET: "prog-sign",
+      SLACK_PROGRESS_CHANNEL_ID: "C1",
+      MULTICA_PROGRESS_WORKSPACE_ID: "prog-ws",
+      MULTICA_PROGRESS_PROJECT_ID: "prog-project",
+      MULTICA_PROGRESS_AGENT_ID: "prog-agent",
+      SLACK_ALLOWED_BOT_IDS: "BPROG1",
+    });
+    await f.admit({
+      type: "message",
+      channel: "C1",
+      user: "UPROG",
+      bot_id: "BPROG1",
+      app_id: "APROG1",
+      ts: "200.001",
+      text: "https://github.com/org/repo/pull/3122 · :robot_face: Bug Resolver <!subteam^S1> 请帮忙 Review，PTAL～",
+    });
+    await f.consume();
+    expect(f.issues.map(i => i.assignee_id)).toEqual(["review-agent"]);
+
+    // Subsequent follow-up without a PR URL hits cached reviewKey directly without calling reactions.get
+    f.state.reactionsGetError = "missing_scope";
+    await f.admit({
+      type: "message",
+      channel: "C1",
+      user: "U2",
+      ts: "201.001",
+      thread_ts: "200.001",
+      text: "<!subteam^S1> help cc again, 更新kit依赖版本",
+    });
+    await f.consume();
+    expect(f.issues.map(i => i.assignee_id)).toEqual(["review-agent"]);
+    expect(f.comments).toHaveLength(1);
+    expect(f.slack.some(s => s.method === "reactions.get")).toBe(false);
+
+    // Non-PR mention or threaded receipt from the same allowlisted progress bot must not create a Chief manual card
+    const nonPrRes = await f.admit({
+      type: "message",
+      channel: "C1",
+      user: "UPROG",
+      bot_id: "BPROG1",
+      app_id: "APROG1",
+      ts: "202.001",
+      text: "<!subteam^S1> 普通进展播报无 PR 链接",
+    });
+    expect(await nonPrRes.json()).toEqual({ action: "ignored", reason: "bot_not_allowed" });
+    const receiptRes = await f.admit({
+      type: "message",
+      channel: "C1",
+      user: "UPROG",
+      bot_id: "BPROG1",
+      app_id: "APROG1",
+      ts: "203.001",
+      thread_ts: "199.001",
+      text: "✅ <@U1> 已将 <https://github.com/org/repo/pull/3122|PR #3122> 转发至 #fintech-eng",
+    });
+    expect(await receiptRes.json()).toEqual({ action: "ignored" });
+    expect(f.issues).toHaveLength(1);
+  });
+
+  it("routes thread review mentions when the root message carries the PR link only in Block Kit blocks", async () => {
+    const f = fixture();
+    f.state.original = {
+      type: "message",
+      channel: "C1",
+      ts: "100.001",
+      thread_ts: "100.001",
+      user: "UBOTUSER",
+      bot_id: "BOTOTHER",
+      text: "fintech-fe 麻烦帮忙 owner review moego-online-booking-client-web#1404",
+      blocks: [{
+        type: "rich_text",
+        elements: [{
+          type: "rich_text_section",
+          elements: [
+            { type: "usergroup", usergroup_id: "S1" },
+            { type: "text", text: " 麻烦帮忙 owner review " },
+            { type: "link", url: "https://github.com/MoeGolibrary/moego-online-booking-client-web/pull/1404", text: "moego-online-booking-client-web#1404" },
+          ],
+        }],
+      }],
+    };
+    await f.admit({ ...mention, ts: "102.001", thread_ts: "100.001", text: "<!subteam^S1> please review" });
+    await f.consume();
+    expect(f.issues.map(i => i.assignee_id)).toEqual(["review-agent"]);
+    expect(f.items().map(i => i.entryType)).toEqual(["pr_review"]);
+  });
+
+  it("does not route thread review mentions when the root message only has a spoofed Block Kit link label", async () => {
+    const f = fixture();
+    f.state.original = {
+      type: "message",
+      channel: "C1",
+      ts: "100.001",
+      thread_ts: "100.001",
+      user: "U2",
+      text: "看看这个链接",
+      blocks: [{
+        type: "rich_text",
+        elements: [{
+          type: "rich_text_section",
+          elements: [
+            { type: "link", url: "https://evil.com/phish", text: "https://github.com/org/repo/pull/1404" },
+          ],
+        }],
+      }],
+    };
+    await f.admit({ ...mention, ts: "102.001", thread_ts: "100.001", text: "<!subteam^S1> please review" });
+    await f.consume();
+    expect(f.issues.map(i => i.assignee_id)).toEqual(["chief"]);
+    expect(f.items().map(i => i.entryType)).toEqual(["mention"]);
+  });
+
+  it("routes a top-level mention to review when the PR link is only in Block Kit blocks", async () => {
+    const f = fixture();
+    await f.admit({
+      ...mention,
+      ts: "105.001",
+      text: "<!subteam^S1> 麻烦帮忙 review repo#1404",
+      blocks: [{
+        type: "rich_text",
+        elements: [{
+          type: "rich_text_section",
+          elements: [
+            { type: "usergroup", usergroup_id: "S1" },
+            { type: "link", url: "https://github.com/MoeGolibrary/repo/pull/1404", text: "repo#1404" },
+          ],
+        }],
+      }],
+    });
+    await f.consume();
+    expect(f.issues.map(i => i.assignee_id)).toEqual(["review-agent"]);
+    expect(f.items().map(i => i.entryType)).toEqual(["pr_review"]);
+  });
+
+  it("admits and routes an allowlisted bot message whose PR link is only in Block Kit blocks", async () => {
+    const f = fixture({ SLACK_ALLOWED_BOT_IDS: "BALLOW1" });
+    await f.admit({
+      type: "message",
+      channel: "C1",
+      user: "UBOT1",
+      bot_id: "BALLOW1",
+      app_id: "AALLOW1",
+      ts: "106.001",
+      text: "<!subteam^S1> 麻烦帮忙 owner review repo#1404",
+      blocks: [{
+        type: "rich_text",
+        elements: [{
+          type: "rich_text_section",
+          elements: [
+            { type: "link", url: "https://github.com/MoeGolibrary/repo/pull/1404", text: "repo#1404" },
+          ],
+        }],
+      }],
+    });
+    await f.consume();
+    expect(f.issues.map(i => i.assignee_id)).toEqual(["review-agent"]);
+    expect(f.items().map(i => i.entryType)).toEqual(["pr_review"]);
+  });
 });

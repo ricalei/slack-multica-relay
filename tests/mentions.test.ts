@@ -3,6 +3,7 @@ import {
   extractBotIdentity,
   findTargetMention,
   hasGitHubPrUrl,
+  hasGitHubPrUrlInMessage,
   isBotReportMessage,
   isSupportedBotMessage,
   isSupportedMessage,
@@ -50,6 +51,8 @@ describe('bot message helpers', () => {
     expect(hasGitHubPrUrl('Please check https://github.com/MoeGolibrary/Boarding_Desktop/pull/7353.')).toBe(true);
     expect(hasGitHubPrUrl('https://evil.com/?u=https://github.com/MoeGolibrary/Boarding_Desktop/pull/7353')).toBe(false);
     expect(hasGitHubPrUrl('<https://evil.com|https://github.com/MoeGolibrary/Boarding_Desktop/pull/7353>')).toBe(false);
+    expect(hasGitHubPrUrl('<https://evil.com|see https://github.com/MoeGolibrary/Boarding_Desktop/pull/7353>')).toBe(false);
+    expect(hasGitHubPrUrl('https://github.com/MoeGolibrary/Boarding_Desktop/pull/7353/../issues/1')).toBe(false);
     expect(hasGitHubPrUrl('https://github.com/MoeGolibrary/Boarding_Desktop/issues/7353')).toBe(false);
     expect(isBotReportMessage(':robot_face: PR #7353 已批准')).toBe(true);
     expect(isBotReportMessage('  :robot_face: done')).toBe(true);
@@ -58,5 +61,82 @@ describe('bot message helpers', () => {
     expect(isBotReportMessage('<@U1>: 🤖 PR #7353 已批准')).toBe(true);
     expect(isBotReportMessage('<@U1>, :robot_face: done')).toBe(true);
     expect(isBotReportMessage('<@U1> help review https://github.com/a/b/pull/1')).toBe(false);
+  });
+
+  it('detects GitHub PR URLs inside Block Kit blocks and attachments while rejecting spoofed labels', () => {
+    // Exact rich_text link structure where fallback text only contains repo#num
+    expect(hasGitHubPrUrlInMessage({
+      text: 'fintech-fe 麻烦帮忙 owner review moego-online-booking-client-web#1404',
+      blocks: [{
+        type: 'rich_text',
+        elements: [{
+          type: 'rich_text_section',
+          elements: [
+            { type: 'usergroup', usergroup_id: 'S072KGYD1AB' },
+            { type: 'text', text: ' 麻烦帮忙 owner review ' },
+            { type: 'link', url: 'https://github.com/MoeGolibrary/moego-online-booking-client-web/pull/1404', text: 'moego-online-booking-client-web#1404' },
+          ],
+        }],
+      }],
+    })).toBe(true);
+
+    // Spoofed rich_text link label must NOT match
+    expect(hasGitHubPrUrlInMessage({
+      text: 'please review',
+      blocks: [{
+        type: 'rich_text',
+        elements: [{
+          type: 'rich_text_section',
+          elements: [
+            { type: 'link', url: 'https://evil.com/phish', text: 'https://github.com/MoeGolibrary/repo/pull/1404' },
+          ],
+        }],
+      }],
+    })).toBe(false);
+
+    // Section mrkdwn, actions button, and table cells
+    expect(hasGitHubPrUrlInMessage({
+      blocks: [{ type: 'section', text: { type: 'mrkdwn', text: '请看 <https://github.com/org/repo/pull/88|PR #88>' } }],
+    })).toBe(true);
+    expect(hasGitHubPrUrlInMessage({
+      blocks: [{ type: 'actions', elements: [{ type: 'button', url: 'https://github.com/org/repo/pull/88/files', text: { type: 'plain_text', text: 'Open' } }] }],
+    })).toBe(true);
+    expect(hasGitHubPrUrlInMessage({
+      blocks: [{ type: 'actions', elements: [{ type: 'button', url: 'https://evil.com', text: { type: 'plain_text', text: 'https://github.com/org/repo/pull/88' } }] }],
+    })).toBe(false);
+    expect(hasGitHubPrUrlInMessage({
+      blocks: [{ type: 'table', rows: [[{ type: 'raw_text', text: 'https://github.com/org/repo/pull/99' }]] }],
+    })).toBe(true);
+
+    // Legacy attachments & unfurls
+    expect(hasGitHubPrUrlInMessage({
+      text: 'please review',
+      attachments: [{ title_link: 'https://github.com/org/repo/pull/42', title: 'PR #42' }],
+    })).toBe(true);
+    expect(hasGitHubPrUrlInMessage({
+      text: 'please review',
+      attachments: [{ title_link: 'https://evil.com', title: 'https://github.com/org/repo/pull/42' }],
+    })).toBe(false);
+    expect(hasGitHubPrUrlInMessage({
+      text: 'please review',
+      attachments: [{ from_url: 'https://github.com/org/repo/pull/42/../issues/1' }],
+    })).toBe(false);
+    expect(hasGitHubPrUrlInMessage({
+      text: 'please review',
+      attachments: [{ fields: [{ title: 'PR', value: 'https://github.com/org/repo/pull/77' }] }],
+    })).toBe(true);
+    expect(hasGitHubPrUrlInMessage({
+      text: 'please review',
+      attachments: [{ actions: [{ type: 'button', text: 'Open', url: 'https://github.com/org/repo/pull/78' }] }],
+    })).toBe(true);
+    expect(hasGitHubPrUrlInMessage({
+      text: 'please review',
+      attachments: [{ actions: [{ type: 'button', text: 'https://github.com/org/repo/pull/78', url: 'https://evil.com' }] }],
+    })).toBe(false);
+
+    // Bounded depth / node count does not crash
+    let deep: Record<string, unknown> = { type: 'link', url: 'https://github.com/org/repo/pull/1' };
+    for (let i = 0; i < 20; i += 1) deep = { type: 'rich_text', elements: [deep] };
+    expect(hasGitHubPrUrlInMessage({ blocks: [deep] })).toBe(false);
   });
 });

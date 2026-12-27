@@ -42,6 +42,7 @@ export function fixture(overrides: NodeJS.ProcessEnv = {}) {
   const kv = new Map<string, string>();
   const state = { bot: "UBUG", dmUser: "U1", member: true, loseIssue: false, issueError: 0,
     runStatus: "queued", firstStatus: "", hideRuns: false, loseComment: false, commentError: 0, updateError: 0, loseCard: false, reactionFailure: "",
+    reactionsGetError: "",
     original: { ...mention, text: "私聊消息", thread_ts: "90.001" } as Record<string, unknown> };
   const fetcher: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
@@ -81,8 +82,10 @@ export function fixture(overrides: NodeJS.ProcessEnv = {}) {
         if (state.loseCard) { state.loseCard = false; throw new Error("timeout"); }
         return Response.json({ ok: true, ts: post.ts, channel: post.channel });
       }
-      if (method === "reactions.get") return Response.json({ ok: true, channel: url.searchParams.get("channel"),
-        message: state.original });
+      if (method === "reactions.get") {
+        if (state.reactionsGetError) return Response.json({ ok: false, error: state.reactionsGetError });
+        return Response.json({ ok: true, channel: url.searchParams.get("channel"), message: state.original });
+      }
       if (method === "reactions.add" && state.reactionFailure) {
         if (state.reactionFailure === "transport") throw new Error(env.CHIEF_CALLBACK_TOKEN);
         return Response.json({ ok: false, error: state.reactionFailure });

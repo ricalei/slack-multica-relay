@@ -836,4 +836,113 @@ describe("Bot PR Review 准入与防循环护栏", () => {
     }
     expect(f).not.toHaveBeenCalled();
   });
+
+  it("仅在显式加白 bot_id/app_id 时允许 progressRoute bot（如 RIntern）进入 primary review，且严防 allowAllBots/黑名单/自环", async () => {
+    const rinternForwardText =
+      "https://github.com/MoeGolibrary/moego-mobile/pull/3122 · :robot_face: Bug Resolver <@U1> 请帮忙 Review，PTAL～";
+    const rinternMsg = {
+      ...event,
+      user: "UPROG",
+      bot_id: "BPROG1",
+      app_id: "APROG1",
+      text: rinternForwardText,
+    };
+
+    // 1. 即使配置 allowAllBots=all 或 userProxyAllowedSenderIds，未显式加白 bot_id/app_id 时仍拦截 progressRoute bot
+    for (const extraEnv of [
+      { SLACK_ALLOWED_BOT_IDS: "all" },
+      { SLACK_ALLOWED_APP_IDS: "all" },
+      { SLACK_USER_PROXY_ALLOWED_SENDER_IDS: "UPROG" },
+    ]) {
+      const f = vi.fn<typeof fetch>();
+      const res = await acceptSlack(request(rinternMsg), { ...multiRouteEnv, ...extraEnv }, f);
+      expect(await res.json()).toEqual({ action: "ignored" });
+      expect(f).not.toHaveBeenCalled();
+    }
+
+    // 2. 显式加白 SLACK_ALLOWED_BOT_IDS=BPROG1 或 SLACK_ALLOWED_APP_IDS=APROG1 后，顶层含 PR URL 且非汇报前缀的 review 消息放行入队
+    const okEnv = { ...multiRouteEnv, SLACK_ALLOWED_BOT_IDS: "BPROG1" };
+    for (const allowEnv of [okEnv, { ...multiRouteEnv, SLACK_ALLOWED_APP_IDS: "APROG1" }]) {
+      const okFetch = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ messageId: "rintern-ok" }));
+      const okRes = await acceptSlack(request(rinternMsg), allowEnv, okFetch);
+      expect(okRes.status).toBe(200);
+      expect(await okRes.json()).toEqual({ action: "accepted", queueMessageId: "rintern-ok" });
+      expect(JSON.parse(String(okFetch.mock.calls[0]![1]!.body))).toMatchObject({
+        routeId: "review",
+        senderType: "bot",
+        senderUserId: "UPROG",
+        sourceBotId: "BPROG1",
+        sourceAppId: "APROG1",
+        operation: "dispatch",
+      });
+    }
+
+    // 3. 线程内回执（如 ✅ 转发回执）、黑名单优先、汇报前缀、无 PR URL、@BugBot 均继续拦截防自环
+    for (const [override, extraEnv, expected] of [
+      [{ thread_ts: "99.000001", text: "✅ <@U1> 已将 <https://github.com/MoeGolibrary/moego-mobile/pull/3122|PR #3122> 转发" }, {}, { action: "ignored" }],
+      [{}, { SLACK_BLOCKED_BOT_IDS: "BPROG1" }, { action: "ignored", reason: "bot_not_allowed" }],
+      [{}, { SLACK_BLOCKED_APP_IDS: "APROG1" }, { action: "ignored", reason: "bot_not_allowed" }],
+      [{}, { SLACK_BLOCKED_SENDER_IDS: "UPROG" }, { action: "ignored", reason: "bot_not_allowed" }],
+      [{ text: ":robot_face: 已完成 https://github.com/MoeGolibrary/moego-mobile/pull/3122 <@U1>" }, {}, { action: "ignored", reason: "bot_not_allowed" }],
+      [{ text: "<@U1> 普通进度通知无链接" }, {}, { action: "ignored", reason: "bot_not_allowed" }],
+      [{ text: `<@UBUG> ${rinternForwardText}` }, {}, { action: "ignored" }],
+    ] as const) {
+      const f = vi.fn<typeof fetch>();
+      const res = await acceptSlack(request({ ...rinternMsg, ...override }), { ...okEnv, ...extraEnv }, f);
+      expect(await res.json()).toEqual(expected);
+      expect(f).not.toHaveBeenCalled();
+    }
+
+    // 4. 即使已加白 SLACK_ALLOWED_BOT_IDS=BPROG1，progress 端点依然严禁自环，且消费端二次校验线程回复和策略变更
+    const progBody = JSON.stringify({
+      type: "event_callback",
+      team_id: "T1",
+      event: { type: "app_mention", channel: "C1", user: "UPROG", bot_id: "BPROG1", app_id: "APROG1", ts: "100.000001", text: `<@UPROG> ${rinternForwardText}` },
+    });
+    const tsNow = String(Math.floor(Date.now() / 1000));
+    const progReq = new Request("https://relay.test/api/slack/progress", {
+      method: "POST",
+      headers: {
+        "x-slack-request-timestamp": tsNow,
+        "x-slack-signature": "v0=" + createHmac("sha256", "prog-secret").update(`v0:${tsNow}:${progBody}`).digest("hex"),
+      },
+      body: progBody,
+    });
+    const progFetch = vi.fn<typeof fetch>();
+    expect(await (await acceptSlack(progReq, okEnv, progFetch, "progress")).json()).toEqual({ action: "ignored" });
+    expect(progFetch).not.toHaveBeenCalled();
+
+    for (const [queuedOverride, consumeEnv] of [
+      [{ threadTs: "99.000001" }, okEnv],
+      [{}, { ...multiRouteEnv, SLACK_ALLOWED_BOT_IDS: "all" }],
+      [{}, { ...multiRouteEnv, SLACK_USER_PROXY_ALLOWED_SENDER_IDS: "UPROG" }],
+    ] as const) {
+      const consumeFetch = vi.fn<typeof fetch>();
+      const cRes = await consumeQueue(
+        new Request(okEnv.RELAY_CONSUMER_URL, {
+          method: "POST",
+          body: JSON.stringify({
+            teamId: "T1", channelId: "C1", messageTs: "100.000001", threadTs: "100.000001",
+            senderType: "bot", senderUserId: "UPROG", sourceBotId: "BPROG1", sourceAppId: "APROG1",
+            text: rinternForwardText, mention: { type: "user", id: "U1" }, operation: "dispatch",
+            ...queuedOverride,
+          }),
+        }),
+        consumeEnv,
+        consumeFetch,
+      );
+      expect(await cRes.json()).toEqual({ action: "ignored", reason: "policy_changed" });
+      expect(consumeFetch).not.toHaveBeenCalled();
+    }
+
+    // 5. BugBot 即使被放进 SLACK_ALLOWED_BOT_IDS 也绝不放行
+    const bugFetch = vi.fn<typeof fetch>();
+    const bugRes = await acceptSlack(
+      request({ ...event, user: "UBUG", bot_id: "BBUG1", text: prText }),
+      { ...multiRouteEnv, SLACK_ALLOWED_BOT_IDS: "BBUG1" },
+      bugFetch,
+    );
+    expect(await bugRes.json()).toEqual({ action: "ignored" });
+    expect(bugFetch).not.toHaveBeenCalled();
+  });
 });

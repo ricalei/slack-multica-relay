@@ -1,4 +1,6 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { digest } from "./queue.js";
+export { digest } from "./queue.js";
 import {
   ApiError,
   threadScopeId,
@@ -8,6 +10,8 @@ import {
   createComment,
   findComment,
   getSlackReplyContext,
+  getDutyIssue,
+  getRecentDutyComments,
   getIssue,
   type ApiConfig,
   type SlackReplyContext,
@@ -22,6 +26,14 @@ import {
 } from "./cancellation.js";
 import { addSlackEyes } from "./reaction.js";
 import { type ThreadStore } from "./thread-store.js";
+import {
+  DEFAULT_DUTY_PROJECT_ID,
+  lookupDmFollowupBinding,
+  setDmThreadThinkingStatus,
+  updateDmFollowupCardVisual,
+  type DmFollowupBinding,
+} from "./dm-followup.js";
+import { extractIssueDescriptionSummary, recentCommentSummaries } from "./dm-summary.js";
 import {
   formatTaskTitle,
   formatTaskDescription,
@@ -38,6 +50,7 @@ interface SlackEventBase {
   threadTs: string;
   senderUserId?: string;
   text: string;
+  hasPrUrl?: boolean;
   files?: unknown;
   filesTruncated?: boolean;
 }
@@ -58,6 +71,7 @@ export interface SlackReleaseApprovalEvent extends SlackEventBase {
 export type SlackThreadEvent = SlackMentionEvent | SlackReleaseApprovalEvent;
 export interface ThreadRouterConfig extends ApiConfig {
   store: ThreadStore;
+  dmDutyProjectId?: string;
   slackReactionToken?: string;
   slackBotUserId?: string;
   ownerSlackUserId?: string;
@@ -103,8 +117,40 @@ export function threadKey(event: {
 export function messageKey(event: SlackThreadEvent): string {
   return `${event.teamId}:${event.channelId}:${event.messageTs}`;
 }
-export function digest(value: string): string {
-  return createHash("sha256").update(value).digest("hex");
+
+export function relayThreadKeys(config: ApiConfig, event: Parameters<typeof threadKey>[0]) {
+  const scope = digest(`${config.multicaWorkspaceId}:${config.multicaProjectId}:${threadScopeId(config)}`);
+  return { scope, key: `relay:${scope}:thread:${digest(threadKey(event))}` };
+}
+
+async function prefetchDutyContext(config: ThreadRouterConfig, mid: string, fetchImpl: typeof fetch) {
+  const duty = { ...config, multicaProjectId: config.dmDutyProjectId ?? DEFAULT_DUTY_PROJECT_ID };
+  const controller = new AbortController();
+  const { signal } = controller;
+  const timer = setTimeout(() => controller.abort(), 2_500);
+  const read = async () => {
+    const issue = await getDutyIssue(duty, mid, fetchImpl, signal);
+    if (!issue) return;
+    const comments = await getRecentDutyComments(duty, mid, fetchImpl, signal);
+    const summary = typeof issue.description === "string" ? extractIssueDescriptionSummary(issue.description, 700) : "";
+    const recent = recentCommentSummaries(comments, 3, 820);
+    const status = typeof issue.status === "string" && /^[a-z_-]{1,32}$/iu.test(issue.status) ? issue.status : "";
+    if (!summary && !recent.length && !status) return;
+    return [
+      ...(status ? [`主单状态：${status}`] : []),
+      ...(summary ? [`主单摘要：${summary}`] : []),
+      ...recent.map((text, index) => `近期评论 ${index + 1}（新到旧）：${text}`),
+    ].join("\n");
+  };
+  try {
+    return await Promise.race([read(), new Promise<undefined>(resolve =>
+      signal.addEventListener("abort", () => resolve(undefined), { once: true }))]);
+  } catch {
+    console.warn("[dm-followup] context_unavailable");
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function routeSlackThreadEvent(
@@ -112,14 +158,7 @@ export async function routeSlackThreadEvent(
   config: ThreadRouterConfig,
   fetchImpl: typeof fetch = fetch,
 ): Promise<ThreadRouteResult> {
-  const scope = digest(
-    config.multicaWorkspaceId +
-      ":" +
-      config.multicaProjectId +
-      ":" +
-      threadScopeId(config),
-  );
-  const key = `relay:${scope}:thread:${digest(threadKey(event))}`;
+  const { scope, key } = relayThreadKeys(config, event);
   const msgKey = `relay:${scope}:message:${digest(messageKey(event))}`;
   const lockKey = key + ":lock",
     owner = randomUUID();
@@ -197,6 +236,7 @@ export async function routeSlackThreadEvent(
     if (!state.reactionMessages.includes(event.messageTs))
       state.reactionMessages.push(event.messageTs);
     await save();
+    let activeFollowup: DmFollowupBinding | undefined;
     const finish = async (
       action: "created" | "comment_persisted" | "duplicate",
     ): Promise<ThreadRouteResult> => {
@@ -213,17 +253,69 @@ export async function routeSlackThreadEvent(
           console.warn("relay_bug_receipt", { eventId: digest(messageKey(event)), reason: "eyes_failed" });
         }
       }
+      if (
+        event.routeId === "progress" &&
+        action !== "duplicate" &&
+        config.slackReactionToken &&
+        /^D[A-Z0-9]+$/u.test(event.channelId)
+      ) {
+        const dmToken = config.slackReactionToken;
+        // Always re-read latest KV binding so concurrent Done/Archive clicks are never overwritten by stale envelopes.
+        const binding =
+          event.threadTs !== event.messageTs
+            ? await lookupDmFollowupBinding(config.store, event.teamId, event.channelId, event.threadTs, event.senderUserId).catch(() => undefined)
+            : undefined;
+        const tasks: Promise<unknown>[] = [
+          setDmThreadThinkingStatus(dmToken, event.channelId, event.threadTs, binding?.identifier ?? activeFollowup?.identifier ?? "", true, fetchImpl),
+        ];
+        if (binding && binding.cardStatus !== "done" && binding.cardStatus !== "archived") {
+          const followersRaw = await config.store.get(`dm_followup_followers:${binding.multicaIssueId}`).catch(() => null);
+          let otherFollowers: string[] = [];
+          try {
+            const parsed = followersRaw ? JSON.parse(followersRaw) : [];
+            if (Array.isArray(parsed)) {
+              otherFollowers = parsed.filter((u): u is string => typeof u === "string" && u !== binding.clickerId);
+            }
+          } catch {
+            otherFollowers = [];
+          }
+          tasks.push(
+            updateDmFollowupCardVisual(dmToken, binding, "thinking", otherFollowers, fetchImpl).catch(() => {
+              console.warn("[dm-followup] thinking_card_update_failed");
+            }),
+          );
+        }
+        await Promise.allSettled(tasks);
+      }
       return { action, issueId: state.issueId };
     };
     const prepare = async (descriptionMarker: string, followup: boolean): Promise<string> => {
       const preparedKey = msgKey + ":envelope";
       const previous = await config.store.get(preparedKey);
-      const envelope = previous
-        ? JSON.parse(previous) as { eventPayload: SlackThreadEvent; replyContext: SlackReplyContext }
-        : { eventPayload: compactEvent(event), replyContext: await getSlackReplyContext(config, fetchImpl) };
+      let envelope: { eventPayload: SlackThreadEvent; replyContext: SlackReplyContext; followupContext?: DmFollowupBinding; dutyContext?: string };
+      if (previous) {
+        envelope = JSON.parse(previous);
+      } else {
+        const followupContext =
+          event.routeId === "progress" && event.threadTs !== event.messageTs
+            ? await lookupDmFollowupBinding(config.store, event.teamId, event.channelId, event.threadTs, event.senderUserId)
+            : undefined;
+        const [replyContext, dutyContext] = await Promise.all([
+          getSlackReplyContext(config, fetchImpl),
+          followupContext ? prefetchDutyContext(config, followupContext.multicaIssueId, fetchImpl) : undefined,
+        ]);
+        envelope = {
+          eventPayload: compactEvent(event),
+          replyContext,
+          ...(followupContext ? { followupContext } : {}),
+          ...(dutyContext ? { dutyContext } : {}),
+        };
+      }
+      if (envelope.followupContext) activeFollowup = envelope.followupContext;
       // Freeze the event, not its role as an Issue or comment: a rejected first
       // create can be overtaken by a follow-up before it is retried.
-      const description = formatTaskDescription(envelope.eventPayload, descriptionMarker, followup, envelope.replyContext);
+      const description = formatTaskDescription(envelope.eventPayload, descriptionMarker, followup,
+        envelope.replyContext, envelope.followupContext, envelope.dutyContext);
       if (!previous)
         await config.store.set(preparedKey, JSON.stringify(envelope), 24 * 60 * 60);
       return description;

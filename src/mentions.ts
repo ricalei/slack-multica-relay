@@ -7,8 +7,12 @@ export interface MentionMatch {
 
 const USER_MENTION = /<@([A-Z0-9]+)(?:\|[^>]+)?>/gu;
 const SUBTEAM_MENTION = /<!subteam\^([A-Z0-9]+)(?:\|[^>]+)?>/gu;
-const GITHUB_PR_URL =
-  /(?:^|[\s<(（\[：:，,])https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9]\d*(?=[/?#\s<>|)）\],.;!?，。；！？]|$)/u;
+const GITHUB_PR_URL_MATCH =
+  /(?:^|[\s<(（\[：:，,])(https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9]\d*(?:\/[^\s<>|)）\],;!?，。；！？?#]*)?)(?=[.?#\s<>|)）\],;!?，。；！？]|$)/gu;
+const STRICT_GITHUB_PR_URL =
+  /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9]\d*(?:[/?#]|$)/u;
+const MAX_BLOCK_DEPTH = 10;
+const MAX_BLOCK_NODES = 500;
 const BOT_REPORT_PREFIX =
   /^(?:\s*(?:<@[A-Z0-9]+(?:\|[^>]+)?>|<!subteam\^[A-Z0-9]+(?:\|[^>]+)?>)[:：,，]?)*\s*(?::robot_face:|🤖)/u;
 
@@ -41,7 +45,98 @@ export function extractBotIdentity(event: SlackMessageEvent): BotIdentity {
 }
 
 export function hasGitHubPrUrl(text: string): boolean {
-  return GITHUB_PR_URL.test(text);
+  const normalized = text.replace(/<([^<>\s|]+)\|[^<>]*>/gu, '<$1>');
+  for (const match of normalized.matchAll(GITHUB_PR_URL_MATCH)) {
+    const candidate = match[1];
+    if (candidate && !/\/\.{1,2}(?:\/|$)/u.test(candidate)) return true;
+  }
+  return false;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isGitHubPrUrl(value: unknown): boolean {
+  if (typeof value !== 'string' || value.length > 2048) return false;
+  const pathPart = value.split(/[?#]/u)[0] ?? '';
+  if (!STRICT_GITHUB_PR_URL.test(value) || /\/\.{1,2}(?:\/|$)/u.test(pathPart) || !URL.canParse(value)) return false;
+  const parsed = new URL(value);
+  return parsed.protocol === 'https:' && parsed.hostname === 'github.com' && !parsed.username && !parsed.password && !parsed.port;
+}
+
+function hasGitHubPrUrlInBlocks(blocks: unknown, budget: { remaining: number }, depth = 0): boolean {
+  if (!Array.isArray(blocks) || depth > MAX_BLOCK_DEPTH || budget.remaining <= 0) return false;
+  for (const item of blocks) {
+    if (hasGitHubPrUrlInNode(item, budget, depth)) return true;
+    if (budget.remaining <= 0) return false;
+  }
+  return false;
+}
+
+function hasGitHubPrUrlInNode(node: unknown, budget: { remaining: number }, depth: number): boolean {
+  if (depth > MAX_BLOCK_DEPTH || budget.remaining <= 0) return false;
+  budget.remaining -= 1;
+  if (!isRecord(node)) return false;
+  const type = typeof node.type === 'string' ? node.type : '';
+  if (type === 'link' || type === 'button') return isGitHubPrUrl(node.url);
+  if (type === 'text' || type === 'mrkdwn' || type === 'plain_text' || type === 'raw_text') {
+    return typeof node.text === 'string' && hasGitHubPrUrl(node.text);
+  }
+  if (isRecord(node.text) && hasGitHubPrUrlInNode(node.text, budget, depth + 1)) return true;
+  if (isRecord(node.accessory) && hasGitHubPrUrlInNode(node.accessory, budget, depth + 1)) return true;
+  if (Array.isArray(node.elements) && hasGitHubPrUrlInBlocks(node.elements, budget, depth + 1)) return true;
+  if (Array.isArray(node.fields) && hasGitHubPrUrlInBlocks(node.fields, budget, depth + 1)) return true;
+  if (Array.isArray(node.rows)) {
+    for (const row of node.rows) {
+      if (budget.remaining <= 0) return false;
+      budget.remaining -= 1;
+      if (Array.isArray(row) && hasGitHubPrUrlInBlocks(row, budget, depth + 1)) return true;
+    }
+  }
+  return false;
+}
+
+function hasGitHubPrUrlInAttachments(attachments: unknown, budget: { remaining: number }): boolean {
+  if (!Array.isArray(attachments) || budget.remaining <= 0) return false;
+  for (const attachment of attachments) {
+    if (budget.remaining <= 0) return false;
+    budget.remaining -= 1;
+    if (!isRecord(attachment)) continue;
+    if (isGitHubPrUrl(attachment.from_url) || isGitHubPrUrl(attachment.original_url) || isGitHubPrUrl(attachment.title_link)) {
+      return true;
+    }
+    if (
+      (typeof attachment.text === 'string' && hasGitHubPrUrl(attachment.text)) ||
+      (typeof attachment.fallback === 'string' && hasGitHubPrUrl(attachment.fallback)) ||
+      (typeof attachment.pretext === 'string' && hasGitHubPrUrl(attachment.pretext))
+    ) {
+      return true;
+    }
+    if (Array.isArray(attachment.fields)) {
+      for (const field of attachment.fields) {
+        if (budget.remaining <= 0) return false;
+        budget.remaining -= 1;
+        if (isRecord(field) && typeof field.value === 'string' && hasGitHubPrUrl(field.value)) return true;
+      }
+    }
+    if (Array.isArray(attachment.actions)) {
+      for (const action of attachment.actions) {
+        if (budget.remaining <= 0) return false;
+        budget.remaining -= 1;
+        if (isRecord(action) && isGitHubPrUrl(action.url)) return true;
+      }
+    }
+    if (Array.isArray(attachment.blocks) && hasGitHubPrUrlInBlocks(attachment.blocks, budget, 1)) return true;
+  }
+  return false;
+}
+
+export function hasGitHubPrUrlInMessage(message: unknown): boolean {
+  if (!isRecord(message)) return false;
+  if (typeof message.text === 'string' && hasGitHubPrUrl(message.text)) return true;
+  const budget = { remaining: MAX_BLOCK_NODES };
+  return hasGitHubPrUrlInBlocks(message.blocks, budget) || hasGitHubPrUrlInAttachments(message.attachments, budget);
 }
 
 export function isBotReportMessage(text: string): boolean {
@@ -114,10 +209,13 @@ export interface BotAdmissionEvent {
   taskType?: string;
   teamId: string;
   channelId: string;
+  messageTs?: string;
+  threadTs?: string;
   senderUserId?: string;
   sourceBotId?: string;
   sourceAppId?: string;
   text: string;
+  hasPrUrl?: boolean;
   operation?: 'dispatch' | 'cancel';
 }
 
@@ -145,6 +243,7 @@ export function isValidBotMentionFields(value: Record<string, unknown>): boolean
     && (value.sourceBotId === undefined || isBotId(value.sourceBotId))
     && (value.sourceAppId === undefined || isAppId(value.sourceAppId))
     && (value.sourceBotId !== undefined || value.sourceAppId !== undefined)
+    && (value.hasPrUrl === undefined || value.hasPrUrl === true)
     && (value.operation === undefined || value.operation === 'dispatch')
   );
 }
@@ -153,6 +252,13 @@ export function isBotMessageAdmitted(
   event: BotAdmissionEvent,
   config: BotAdmissionPolicy,
 ): boolean {
+  const explicitAppBotAllowed =
+    (event.sourceBotId !== undefined && config.allowedBotIds.has(event.sourceBotId))
+    || (event.sourceAppId !== undefined && config.allowedAppIds.has(event.sourceAppId));
+  const isTopLevelMessage =
+    event.messageTs !== undefined
+    && event.threadTs !== undefined
+    && event.threadTs === event.messageTs;
   if (
     (event.routeId !== undefined && event.routeId !== 'review')
     || (event.taskType !== undefined && event.taskType !== 'mention_review')
@@ -171,10 +277,11 @@ export function isBotMessageAdmitted(
     || event.senderUserId === config.ownerSlackUserId
     || (event.senderUserId !== undefined
       && (event.senderUserId === config.bugRoute?.botUserId
-        || event.senderUserId === config.progressRoute?.botUserId
+        || (event.senderUserId === config.progressRoute?.botUserId
+          && (!explicitAppBotAllowed || !isTopLevelMessage))
         || config.blockedSenderIds.has(event.senderUserId)))
     || isBotReportMessage(event.text)
-    || !hasGitHubPrUrl(event.text)
+    || (!hasGitHubPrUrl(event.text) && event.hasPrUrl !== true)
     || !findTargetMention(event.text, config.targetUserIds, config.targetSubteamIds)
   )
     return false;
@@ -183,10 +290,9 @@ export function isBotMessageAdmitted(
     && event.senderUserId !== undefined
     && config.userProxyAllowedSenderIds.has(event.senderUserId);
   const appBotAllowed =
-    (event.sourceBotId !== undefined
-      && (config.allowAllBots || config.allowedBotIds.has(event.sourceBotId)))
-    || (event.sourceAppId !== undefined
-      && (config.allowAllApps || config.allowedAppIds.has(event.sourceAppId)));
+    explicitAppBotAllowed
+    || (event.sourceBotId !== undefined && config.allowAllBots)
+    || (event.sourceAppId !== undefined && config.allowAllApps);
   return userProxyAllowed || appBotAllowed;
 }
 
@@ -220,6 +326,8 @@ export interface SlackMessageEvent {
   app_id?: unknown;
   bot_profile?: unknown;
   files?: unknown;
+  blocks?: unknown;
+  attachments?: unknown;
 }
 
 export function isCancelCommand(

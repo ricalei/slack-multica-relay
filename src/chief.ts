@@ -5,7 +5,7 @@ import { ChiefLedger, applyAction, chiefTarget, finished, idPattern, messageCont
 import { openOwnerDm, recoverParent, setThreadStatus, showThreadStatus, syncCard } from "./chief-dm.js";
 import { enqueue } from "./queue.js";
 import { addSlackEyes } from "./reaction.js";
-import { isBotReportMessage, isBotMessageAdmitted, extractBotIdentity, hasGitHubPrUrl, isSupportedMessage, isUserId, findTargetMention, isCancelCommand } from "./mentions.js";
+import { isBotReportMessage, isBotMessageAdmitted, extractBotIdentity, hasGitHubPrUrl, hasGitHubPrUrlInMessage, isSupportedMessage, isUserId, findTargetMention, isCancelCommand } from "./mentions.js";
 import { digest, messageKey, type SlackThreadEvent, type ThreadRouteResult } from "./thread-router.js";
 import { compareTimestamp } from "./cancellation.js";
 import { hasSecret } from "./secret-scan.js";
@@ -33,13 +33,15 @@ export function tagPersonal(event: SlackThreadEvent, body: Record<string, unknow
   const raw = record(body.event) ? body.event : {};
   // Router keeps its compact file contract. Only Chief consumes the extra context.
   const context = event.operation === "cancel" || event.taskType === "release_approval" ? {} : messageContext(raw, c);
+  const hasPrUrl = event.hasPrUrl === true || hasGitHubPrUrl(event.text) || hasGitHubPrUrlInMessage(raw);
   if (hasSecret(event.text, c) || hasSecret(JSON.stringify(event.files ?? []), c) ||
-      (context.blocked && event.threadTs === event.messageTs && !hasGitHubPrUrl(event.text))) {
+      (context.blocked && event.threadTs === event.messageTs && !hasPrUrl)) {
     return { routeId: "chief", target: chiefTarget(c), teamId: event.teamId, user: c.ownerSlackUserId,
       kind: "redacted", channel: event.channelId, stamp: event.messageTs, thread: event.threadTs,
       requester: event.senderUserId, channelType: raw.channel_type };
   }
   return { ...event, chiefTarget: chiefTarget(c), channelType: raw.channel_type,
+    ...(hasPrUrl && !hasGitHubPrUrl(event.text) ? { hasPrUrl: true } : {}),
     ...(context.blocked ? { files: undefined, chiefContext: { blocked: true } }
       : context.files || context.attachments ? { chiefContext: context } : {}),
     external: body.is_ext_shared_channel === true ||
@@ -49,8 +51,7 @@ export function tagPersonal(event: SlackThreadEvent, body: Record<string, unknow
 type Tagged = SlackThreadEvent & { chiefTarget?: string; channelType?: string; external?: boolean;
   chiefContext?: ReturnType<typeof messageContext> };
 export function personalAdmitted(event: Tagged, c: RelayConfig): boolean {
-  if (event.chiefTarget !== undefined && (!c.chief || event.routeId !== "review" ||
-      event.chiefTarget !== chiefTarget(c))) return false;
+  if (event.chiefTarget !== undefined && (!c.chief || event.routeId !== "review" || event.chiefTarget !== chiefTarget(c))) return false;
   // A pre-cutover Owner dispatch must never launch Bug alongside Chief. Keep the original cancellation path.
   if (c.chief && event.routeId === "bug" && event.senderUserId === c.ownerSlackUserId &&
       !direct(event.channelId) && event.operation !== "cancel") return false;
@@ -176,7 +177,15 @@ async function slackRead(token: string, method: string, params: Record<string, s
   });
   if (!response.ok) throw new Error("slack_unavailable");
   const body: unknown = await response.json();
-  if (!record(body) || body.ok !== true) return;
+  if (!record(body) || body.ok !== true) {
+    console.warn("slack_read_failed", {
+      method,
+      error: record(body) && typeof body.error === "string" && /^[a-z0-9_-]{1,64}$/iu.test(body.error)
+        ? body.error
+        : "unknown",
+    });
+    return;
+  }
   return body;
 }
 
@@ -191,16 +200,13 @@ async function internal(c: RelayConfig, user: unknown, fetchImpl: typeof fetch) 
 async function readMessage(c: RelayConfig, channel: string, stamp: string, fetchImpl: typeof fetch) {
   const reply = await slackRead(c.slackReactionToken, "reactions.get", { channel, timestamp: stamp }, fetchImpl);
   const message = reply?.message;
-  if (reply?.channel === channel && record(message) && message.ts === stamp && typeof message.text === "string")
-    return message;
+  if (reply?.channel === channel && record(message) && message.ts === stamp &&
+      (typeof message.text === "string" || Array.isArray(message.blocks) || Array.isArray(message.attachments))) return message;
 }
 
-async function reviewInThread(c: RelayConfig, ledger: ChiefLedger, channelId: string, threadTs: string,
-  fetchImpl: typeof fetch) {
-  const key = ledger.reviewKey({ teamId: c.teamId, channelId, threadTs });
-  const context = await ledger.store.get(key);
-  return context ? idPattern.test(context) :
-    hasGitHubPrUrl(String((await readMessage(c, channelId, threadTs, fetchImpl))?.text ?? ""));
+async function reviewInThread(c: RelayConfig, ledger: ChiefLedger, channelId: string, threadTs: string, fetchImpl: typeof fetch) {
+  const context = await ledger.store.get(ledger.reviewKey({ teamId: c.teamId, channelId, threadTs }));
+  return context ? idPattern.test(context) : hasGitHubPrUrlInMessage(await readMessage(c, channelId, threadTs, fetchImpl));
 }
 
 type OwnerTrigger = { channel: string; stamp: string; input?: "text" | "note" };
@@ -295,7 +301,7 @@ export async function deliverReviewOrChief(event: Tagged, c: RelayConfig, fetchI
           (!!event.sourceAppId && c.allowedAppIds.has(event.sourceAppId)) ||
           (!!event.senderUserId && c.allowUserProxyBots && c.userProxyAllowedSenderIds.has(event.senderUserId)))
         : await internal(c, event.senderUserId, fetchImpl)));
-      let review = release || hasGitHubPrUrl(text);
+      let review = release || hasGitHubPrUrl(text) || event.hasPrUrl === true;
       if (!review && threadTs !== messageTs && trusted) {
         review = await reviewInThread(c, ledger, channelId, threadTs, fetchImpl);
       }
@@ -444,19 +450,20 @@ async function runPersonal(data: Record<string, unknown>, c: RelayConfig, fetchI
     const bot = extractBotIdentity(msg ?? {});
     if ((isUserId(user) && c.blockedSenderIds.has(user)) ||
         (bot.botId && c.blockedBotIds.has(bot.botId)) || (bot.appId && c.blockedAppIds.has(bot.appId))) return ignored();
+    const msgText = typeof msg?.text === "string" ? msg.text : "";
     // A reaction can arrive first. Only the signed message may dispatch an Owner command.
     if (msg && user === c.ownerSlackUserId && !bot.isBot &&
         (direct(channel) ? channel === await openOwnerDm(c, fetchImpl) :
           (c.allowAllChannels || c.allowedChannelIds.has(channel)) &&
-          findTargetMention(String(msg.text), new Set([c.chief!.botUserId]), new Set()))) return ignored();
+          findTargetMention(msgText, new Set([c.chief!.botUserId]), new Set()))) return ignored();
     // Never create a competing Chief issue while awaiting an independently signed PR mention.
     const reviewCandidate = !!msg && !direct(channel) &&
-      !!findTargetMention(String(msg.text), c.targetUserIds, c.targetSubteamIds) &&
-      (hasGitHubPrUrl(String(msg.text)) || (ts(msg.thread_ts) && msg.thread_ts !== stamp &&
+      !!findTargetMention(msgText, c.targetUserIds, c.targetSubteamIds) &&
+      (hasGitHubPrUrlInMessage(msg) || (ts(msg.thread_ts) && msg.thread_ts !== stamp &&
         await reviewInThread(c, ledger, channel, msg.thread_ts, fetchImpl)));
     source = { entryType: "eyes", requesterId: isUserId(user) ? user : "unknown",
       channelId: channel, messageTs: stamp, threadTs: ts(msg?.thread_ts) ? msg.thread_ts : stamp,
-      text: msg ? String(msg.text) : "无法读取被关注的消息，请检查权限。",
+      text: msg ? msgText : "无法读取被关注的消息，请检查权限。",
       ...messageContext(msg ?? {}, c),
       manualOnly: !msg || bot.isBot || reviewCandidate || !await internal(c, user, fetchImpl) };
   } else return ignored();

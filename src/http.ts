@@ -4,6 +4,8 @@ import { loadRelayConfig, type RelayConfig } from "./config.js";
 import { verifySlackSignature } from "./signature.js";
 import {
   findTargetMention,
+  hasGitHubPrUrl,
+  hasGitHubPrUrlInMessage,
   isCancelCommand,
   canCancelTask,
   isSlackId,
@@ -29,6 +31,8 @@ import {
 import { assignee, threadScopeId } from "./multica-api.js";
 import { UpstashThreadStore } from "./thread-store.js";
 import { enqueue } from "./queue.js";
+import { handleSentryBatchResolve } from "./sentry-batch-resolve.js";
+import { handleDmCardEnrich } from "./dm-card-enrich.js";
 import { canLogBot, acceptPersonal, tagPersonal, consumePersonal, deliverReviewOrChief, personalAdmitted } from "./chief.js";
 import { ChiefLedger } from "./chief-ledger.js";
 import { compactEvent } from "./task-presentation.js";
@@ -174,6 +178,11 @@ function parsedEvent(value: unknown): SlackThreadEvent {
       (value.routeId !== "review" && value.taskType === "release_approval"))
       throw new Error("invalid_event");
   }
+  if (
+    value.hasPrUrl !== undefined &&
+    (value.hasPrUrl !== true || (value.routeId !== undefined && value.routeId !== "review") || value.taskType === "release_approval")
+  )
+    throw new Error("invalid_event");
   if (value.taskType === "release_approval") {
     const approval = value.releaseApproval;
     if (
@@ -355,11 +364,19 @@ export async function acceptSlack(
     hasBotAuthorization(body, config.progressRoute!.botUserId);
   const isHuman = isSupportedMessage(event);
   const isBot = !isHuman && source === "primary" && !isDm && isSupportedBotMessage(event);
+  const botIdentity = isBot ? extractBotIdentity(event) : undefined;
+  const isExplicitlyAllowedProgressBot =
+    isBot &&
+    typeof event.user === "string" &&
+    event.user === config.progressRoute?.botUserId &&
+    (event.thread_ts === undefined || event.thread_ts === event.ts) &&
+    ((botIdentity?.botId !== undefined && config.allowedBotIds.has(botIdentity.botId)) ||
+      (botIdentity?.appId !== undefined && config.allowedAppIds.has(botIdentity.appId)));
   if (
     (!isHuman && !isBot) ||
     (typeof event.user === "string" &&
       (event.user === config.bugRoute?.botUserId ||
-        event.user === config.progressRoute?.botUserId)) ||
+        (event.user === config.progressRoute?.botUserId && !isExplicitlyAllowedProgressBot))) ||
     (source === "progress" && event.type !== "app_mention" && !(isAuthorizedProgressDm && event.type === "message"))
   )
     return json({ action: "ignored" });
@@ -391,7 +408,6 @@ export async function acceptSlack(
         ? { type: "user" as const, id: config.progressRoute.botUserId }
         : undefined);
   if (!mention) return json({ action: "ignored", reason: "not_addressed" });
-  const botIdentity = isBot ? extractBotIdentity(event) : undefined;
   const botFields = isBot ? {
     routeId,
     senderType: "bot" as const,
@@ -414,6 +430,7 @@ export async function acceptSlack(
       threadTs: event.thread_ts ?? event.ts,
       ...(botFields ?? { senderUserId: event.user }),
       text: event.text,
+      ...(routeId === "review" && !hasGitHubPrUrl(event.text as string) && hasGitHubPrUrlInMessage(event) ? { hasPrUrl: true } : {}),
       mention,
       ...(event.files ? { files: event.files } : {}),
     });
@@ -495,6 +512,10 @@ export async function consumeQueue(
   let event: SlackThreadEvent;
   try {
     const data: unknown = JSON.parse(raw);
+    if (record(data) && data.taskType === "sentry_batch_resolve")
+      return handleSentryBatchResolve(data, env, fetchImpl);
+    if (record(data) && data.taskType === "dm_card_enrich")
+      return handleDmCardEnrich(data, env, fetchImpl, config.progressRoute);
     if (record(data) && data.routeId === "chief") return consumePersonal(data, config, fetchImpl);
     event = parsedEvent(data);
     if (!personalAdmitted(event, config)) return json({ action: "ignored", reason: "route_changed" });
@@ -560,6 +581,7 @@ export async function consumeQueue(
       event,
       {
         ...config,
+        dmDutyProjectId: env.SENTRY_DUTY_MULTICA_PROJECT_ID?.trim() || undefined,
         slackBotUserId:
           event.routeId === "bug"
             ? config.bugRoute?.botUserId

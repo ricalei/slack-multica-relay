@@ -1,5 +1,6 @@
 export interface MulticaIssue {
   id: string;
+  identifier?: string;
   title: string;
   description?: string | null;
   status?: string;
@@ -11,6 +12,7 @@ export interface MulticaIssue {
 export interface MulticaComment {
   id: string;
   content: string;
+  created_at?: string;
   author_type?: string;
   issue_id?: string;
   trigger_outcomes?: unknown;
@@ -227,11 +229,12 @@ async function* issueCommentPages(
   config: ApiConfig,
   issueId: string,
   fetchImpl: typeof fetch,
+  recent?: { limit: number; signal: AbortSignal },
 ): AsyncGenerator<MulticaComment[]> {
   let before = "",
     beforeId = "";
   for (let page = 0; page < 50; page++) {
-    const query = new URLSearchParams({ recent: "100" });
+    const query = new URLSearchParams({ recent: String(recent?.limit ?? 100) });
     if (before) {
       query.set("before", before);
       query.set("before_id", beforeId);
@@ -239,7 +242,7 @@ async function* issueCommentPages(
     const response = await api(
       config,
       `/api/issues/${encodeURIComponent(issueId)}/comments?${query}`,
-      {},
+      recent ? { signal: recent.signal, redirect: "error" } : {},
       fetchImpl,
     );
     if (!response.ok) throw new ApiError(response.status);
@@ -264,6 +267,29 @@ async function* issueCommentPages(
     beforeId = nextId;
   }
   throw new Error("comment_lookup_limit");
+}
+
+// A duty issue is owned by the duty project, not the progress relay's assignee.
+export async function getDutyIssue(
+  config: ApiConfig, issueId: string, fetchImpl: typeof fetch, signal: AbortSignal,
+): Promise<MulticaIssue | undefined> {
+  const response = await api(config, `/api/issues/${encodeURIComponent(issueId)}`,
+    { method: "GET", redirect: "error", signal }, fetchImpl);
+  if (!response.ok) return;
+  const raw: unknown = await response.json();
+  if (!object(raw) || raw.id !== issueId || raw.workspace_id !== config.multicaWorkspaceId ||
+      raw.project_id !== config.multicaProjectId) return;
+  return issue({ ...raw, title: typeof raw.title === "string" ? raw.title : "" });
+}
+
+export async function getRecentDutyComments(
+  config: ApiConfig, issueId: string, fetchImpl: typeof fetch, signal: AbortSignal,
+): Promise<MulticaComment[]> {
+  signal.throwIfAborted();
+  for await (const page of issueCommentPages(config, issueId, fetchImpl, { limit: 10, signal })) {
+    return page.filter(row => row.issue_id === undefined || row.issue_id === issueId);
+  }
+  return [];
 }
 export async function createComment(
   config: ApiConfig,
