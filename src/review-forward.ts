@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { updateEphemeralActionMessage } from "./slack-ephemeral.js";
+import { RESPONSE_URL_RE, updateEphemeralActionMessage } from "./slack-ephemeral.js";
 import { verifySlackSignature } from "./signature.js";
 import { UpstashThreadStore, type ThreadStore } from "./thread-store.js";
 import {
@@ -26,7 +26,6 @@ const DEDUP_TTL_SECONDS = 7 * 24 * 60 * 60;
 const MAX_BODY_BYTES = 256 * 1024;
 const SLACK_USER_ID_RE = /^[UW][A-Z0-9]+$/u;
 const CHANNEL_ID_RE = /^[CG][A-Z0-9]+$/u;
-const RESPONSE_URL_RE = /^https:\/\/hooks\.slack\.com\/actions\/[\w-]+\/[\w-]+\/[\w-]+$/u;
 
 export interface ReviewForwardRuntime {
   signingSecrets: string[];

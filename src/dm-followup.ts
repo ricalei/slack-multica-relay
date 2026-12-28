@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { verifySlackSignature } from "./signature.js";
+import { RESPONSE_URL_RE } from "./slack-ephemeral.js";
 import { getDutyIssue, type ApiConfig } from "./multica-api.js";
 import { enqueueDmCardEnrich } from "./queue.js";
 import type { DmCardStatus, DmFollowupBinding, DmFollowupRuntime } from "./dm-followup-contract.js";
@@ -36,7 +37,6 @@ const DM_CHANNEL_ID_RE = /^D[A-Z0-9]+$/u;
 const TS_RE = /^\d+\.\d{1,6}$/u;
 const SLACK_TEAM_ID_RE = /^[TE][A-Z0-9]+$/u;
 const SOURCE_PERMALINK_RE = /^https:\/\/[a-z0-9-]+\.slack\.com\/archives\/[CG][A-Z0-9]+\/p\d+(?:\?thread_ts=\d+\.\d{1,6}&cid=[CG][A-Z0-9]+)?$/u;
-const RESPONSE_URL_RE = /^https:\/\/hooks\.slack\.com\/actions\/[\w-]+\/[\w-]+\/[\w-]+$/u;
 
 interface SlackActionPayload {
   type?: string;

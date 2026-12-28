@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { updateEphemeralActionMessage } from "./slack-ephemeral.js";
+import { RESPONSE_URL_RE, updateEphemeralActionMessage } from "./slack-ephemeral.js";
 import { verifySlackSignature } from "./signature.js";
 import { UpstashThreadStore, type ThreadStore } from "./thread-store.js";
 import {
@@ -23,7 +23,6 @@ const SLACK_USER_ID_RE = /^[UW][A-Z0-9]+$/u;
 const ACTION_ID_RE = /^fintech_sentry_action:([1-9][0-9]{0,19})$/;
 const MULTICA_ID_RE = /^[0-9a-fA-F-]{8,64}$/;
 const FIN_IDENT_RE = /^FIN-[1-9][0-9]{0,7}$/;
-const RESPONSE_URL_RE = /^https:\/\/hooks\.slack\.com\/actions\/[\w-]+\/[\w-]+\/[\w-]+$/u;
 
 export interface MulticaSyncConfig {
   apiBaseUrl: string;
