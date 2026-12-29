@@ -1,8 +1,9 @@
 export interface ThreadStore {
   get(key: string): Promise<string | null>;
   set(key: string, value: string, ttlSeconds: number): Promise<void>;
-  setIfAbsent(key: string, value: string, ttlSeconds: number): Promise<boolean>;
-  releaseIfOwner(key: string, owner: string): Promise<void>;
+  setIfUnchanged?(key: string, expected: string, value: string, ttlSeconds: number): Promise<boolean>;
+  setIfAbsent(key: string, value: string, ttlSeconds: number, timeoutMs?: number): Promise<boolean>;
+  releaseIfOwner(key: string, owner: string, timeoutMs?: number): Promise<void>;
 }
 
 interface UpstashResponse {
@@ -19,6 +20,7 @@ export class UpstashThreadStore implements ThreadStore {
     private readonly url: string,
     private readonly token: string,
     private readonly fetchImpl: typeof fetch = fetch,
+    private readonly cleanupFetch: typeof fetch = fetchImpl,
   ) {}
 
   async get(key: string): Promise<string | null> {
@@ -30,12 +32,21 @@ export class UpstashThreadStore implements ThreadStore {
     await this.command(['SET', key, value, 'EX', String(ttlSeconds)]);
   }
 
-  async setIfAbsent(key: string, value: string, ttlSeconds: number): Promise<boolean> {
-    const result = await this.command(['SET', key, value, 'NX', 'EX', String(ttlSeconds)]);
+  async setIfUnchanged(key: string, expected: string, value: string, ttlSeconds: number): Promise<boolean> {
+    const result = await this.command([
+      'EVAL',
+      'if redis.call("get", KEYS[1]) ~= ARGV[1] then return 0 end redis.call("set", KEYS[1], ARGV[2], "EX", ARGV[3]) return 1',
+      '1', key, expected, value, String(ttlSeconds),
+    ]);
+    return result === 1;
+  }
+
+  async setIfAbsent(key: string, value: string, ttlSeconds: number, timeoutMs?: number): Promise<boolean> {
+    const result = await this.command(['SET', key, value, 'NX', 'EX', String(ttlSeconds)], this.fetchImpl, timeoutMs);
     return result === 'OK';
   }
 
-  async releaseIfOwner(key: string, owner: string): Promise<void> {
+  async releaseIfOwner(key: string, owner: string, timeoutMs?: number): Promise<void> {
     // 只删除仍由当前请求持有的锁，避免旧请求超时后误删新请求的锁。
     await this.command([
       'EVAL',
@@ -43,18 +54,18 @@ export class UpstashThreadStore implements ThreadStore {
       '1',
       key,
       owner,
-    ]);
+    ], this.cleanupFetch, timeoutMs);
   }
 
-  private async command(command: string[]): Promise<unknown> {
-    const response = await this.fetchImpl(this.url, {
+  private async command(command: string[], fetchImpl = this.fetchImpl, timeoutMs = 2_000): Promise<unknown> {
+    const response = await fetchImpl(this.url, {
       method: 'POST',
       headers: {
         authorization: `Bearer ${this.token}`,
         'content-type': 'application/json',
       },
       body: JSON.stringify(command),
-      signal: AbortSignal.timeout(2_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!response.ok) throw new Error(`Thread store failed with HTTP ${response.status}`);
     const body = await response.json() as UpstashResponse;
@@ -78,6 +89,13 @@ export class MemoryThreadStore implements ThreadStore {
 
   async set(key: string, value: string, ttlSeconds: number): Promise<void> {
     this.values.set(key, { value, expiresAt: Date.now() + ttlSeconds * 1000 });
+  }
+
+  async setIfUnchanged(key: string, expected: string, value: string, ttlSeconds: number): Promise<boolean> {
+    const entry = this.values.get(key);
+    if (!entry || entry.expiresAt <= Date.now() || entry.value !== expected) return false;
+    this.values.set(key, { value, expiresAt: Date.now() + ttlSeconds * 1000 });
+    return true;
   }
 
   async setIfAbsent(key: string, value: string, ttlSeconds: number): Promise<boolean> {

@@ -13,15 +13,8 @@ import type {
   ThreadState,
   ThreadRouterConfig,
   ThreadRouteResult,
-} from "./thread-router.js";
-
-export interface CancellationState {
-  messageTs: string;
-  phase: "cancelling" | "cleaning" | "done";
-  runIds?: string[];
-  remainingMessages?: string[];
-  outcome?: "cancelled" | "no_active_run" | "ignored";
-}
+} from "./thread-contract.js";
+export type { CancellationState } from "./thread-contract.js";
 
 export async function cancelThread(
   event: SlackThreadEvent,

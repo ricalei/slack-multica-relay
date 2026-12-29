@@ -1,4 +1,6 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { digest } from "./queue.js";
+export { digest } from "./queue.js";
 import {
   ApiError,
   threadScopeId,
@@ -8,18 +10,30 @@ import {
   createComment,
   findComment,
   getSlackReplyContext,
+  getDutyIssue,
+  getRecentDutyComments,
+  getIssue,
   type ApiConfig,
   type SlackReplyContext,
 } from "./multica-api.js";
-import type { MentionMatch } from "./mentions.js";
-import { addSlackReaction, reactionErrorDetails } from "./reaction.js";
 import {
   cancelThread,
   compareTimestamp,
   maxTimestamp,
-  type CancellationState,
 } from "./cancellation.js";
-import { type ThreadStore } from "./thread-store.js";
+import { addSlackEyes } from "./reaction.js";
+import type { SlackThreadEvent, ThreadRouteResult, ThreadRouterConfig, ThreadState } from "./thread-contract.js";
+export type {
+  SlackMentionEvent, SlackReleaseApprovalEvent, SlackThreadEvent, ThreadRouteResult, ThreadRouterConfig, ThreadState,
+} from "./thread-contract.js";
+import {
+  DEFAULT_DUTY_PROJECT_ID,
+  lookupDmFollowupBinding,
+  setDmThreadThinkingStatus,
+  updateDmFollowupCardVisual,
+  type DmFollowupBinding,
+} from "./dm-followup.js";
+import { extractIssueDescriptionSummary, recentCommentSummaries } from "./dm-summary.js";
 import {
   formatTaskTitle,
   formatTaskDescription,
@@ -27,56 +41,60 @@ import {
   compactEvent,
 } from "./task-presentation.js";
 
-export interface SlackThreadEvent {
-  teamId: string;
-  channelId: string;
-  messageTs: string;
-  threadTs: string;
-  senderUserId: string;
-  text: string;
-  mention: MentionMatch;
-  files?: unknown;
-  filesTruncated?: boolean;
-  operation?: "dispatch" | "cancel";
-}
-export interface ThreadRouterConfig extends ApiConfig {
-  store: ThreadStore;
-  slackReactionToken?: string;
-  slackReactionName?: string;
-}
-export interface ThreadState {
-  version: 2;
-  rootMessageKey: string;
-  issueId?: string;
-  creating: boolean;
-  lastMessageTs?: string;
-  ignoredThrough?: string;
-  reactionMessages?: string[];
-  reactionHistoryKnown?: boolean;
-  cancellation?: CancellationState;
-}
 interface MessageState {
   phase: "writing" | "done" | "rejected";
 }
-export interface ThreadRouteResult {
-  action:
-    | "created"
-    | "comment_persisted"
-    | "duplicate"
-    | "cancelled"
-    | "no_active_run"
-    | "ignored";
-  issueId?: string;
-}
 export const STATE_TTL_SECONDS = 90 * 24 * 60 * 60;
-export function threadKey(event: SlackThreadEvent): string {
+export function threadKey(event: {
+  teamId: string;
+  channelId: string;
+  threadTs: string;
+  taskType?: string;
+  releaseApproval?: { prUrl: string };
+}): string {
+  if (event.taskType === "release_approval") {
+    if (!event.releaseApproval?.prUrl) throw new Error("invalid_thread_state");
+    return `${event.teamId}:${event.channelId}:release_approval:${event.releaseApproval.prUrl}`;
+  }
   return `${event.teamId}:${event.channelId}:${event.threadTs}`;
 }
 export function messageKey(event: SlackThreadEvent): string {
   return `${event.teamId}:${event.channelId}:${event.messageTs}`;
 }
-export function digest(value: string): string {
-  return createHash("sha256").update(value).digest("hex");
+
+export function relayThreadKeys(config: ApiConfig, event: Parameters<typeof threadKey>[0]) {
+  const scope = digest(`${config.multicaWorkspaceId}:${config.multicaProjectId}:${threadScopeId(config)}`);
+  return { scope, key: `relay:${scope}:thread:${digest(threadKey(event))}` };
+}
+
+async function prefetchDutyContext(config: ThreadRouterConfig, mid: string, fetchImpl: typeof fetch) {
+  const duty = { ...config, multicaProjectId: config.dmDutyProjectId ?? DEFAULT_DUTY_PROJECT_ID };
+  const controller = new AbortController();
+  const { signal } = controller;
+  const timer = setTimeout(() => controller.abort(), 2_500);
+  const read = async () => {
+    const issue = await getDutyIssue(duty, mid, fetchImpl, signal);
+    if (!issue) return;
+    const comments = await getRecentDutyComments(duty, mid, fetchImpl, signal);
+    const summary = typeof issue.description === "string" ? extractIssueDescriptionSummary(issue.description, 700) : "";
+    const recent = recentCommentSummaries(comments, 3, 820);
+    const status = typeof issue.status === "string" && /^[a-z_-]{1,32}$/iu.test(issue.status) ? issue.status : "";
+    if (!summary && !recent.length && !status) return;
+    return [
+      ...(status ? [`主单状态：${status}`] : []),
+      ...(summary ? [`主单摘要：${summary}`] : []),
+      ...recent.map((text, index) => `近期评论 ${index + 1}（新到旧）：${text}`),
+    ].join("\n");
+  };
+  try {
+    return await Promise.race([read(), new Promise<undefined>(resolve =>
+      signal.addEventListener("abort", () => resolve(undefined), { once: true }))]);
+  } catch {
+    console.warn("[dm-followup] context_unavailable");
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function routeSlackThreadEvent(
@@ -84,14 +102,7 @@ export async function routeSlackThreadEvent(
   config: ThreadRouterConfig,
   fetchImpl: typeof fetch = fetch,
 ): Promise<ThreadRouteResult> {
-  const scope = digest(
-    config.multicaWorkspaceId +
-      ":" +
-      config.multicaProjectId +
-      ":" +
-      threadScopeId(config),
-  );
-  const key = `relay:${scope}:thread:${digest(threadKey(event))}`;
+  const { scope, key } = relayThreadKeys(config, event);
   const msgKey = `relay:${scope}:message:${digest(messageKey(event))}`;
   const lockKey = key + ":lock",
     owner = randomUUID();
@@ -117,8 +128,36 @@ export async function routeSlackThreadEvent(
     const marker = `<!-- relay-thread:${scope}:${digest(threadKey(event))} -->`;
     const save = () =>
       config.store.set(key, JSON.stringify(state), STATE_TTL_SECONDS);
-    if (event.operation === "cancel")
+    if (event.operation === "cancel") {
+      // Bug cancellation belongs to the original requester or the configured owner,
+      // never to the mentioned Bot. Check before writing cancellation/ignored state.
+      if (event.routeId === "bug" && (!event.senderUserId || event.senderUserId !== config.ownerSlackUserId)) {
+        const issue = state.issueId
+          ? await getIssue(config, state.issueId, fetchImpl)
+          : await findIssue(config, marker, fetchImpl);
+        let requester: string | undefined;
+        if (issue) {
+          if (!issue.description?.startsWith(marker + "\n")) throw new Error("invalid_issue_scope");
+          requester = readTaskMessage(issue.description).senderUserId;
+        } else {
+          if (!state.creating) return { action: "ignored" };
+          // The root envelope was frozen before POST. It proves ownership even
+          // while a committed Issue is not yet discoverable, so cancellation
+          // can persist its intent before later follow-ups reach the thread.
+          const frozen = await config.store.get(`relay:${scope}:message:${digest(state.rootMessageKey)}:envelope`);
+          if (!frozen) throw new Error("cancellation_pending");
+          const original = JSON.parse(frozen)?.eventPayload;
+          if (!original || original.routeId !== "bug" ||
+            original.teamId !== event.teamId || original.channelId !== event.channelId ||
+            original.threadTs !== event.threadTs || messageKey(original) !== state.rootMessageKey ||
+            typeof original.senderUserId !== "string") throw new Error("invalid_thread_state");
+          requester = original.senderUserId;
+        }
+        if (!requester || requester !== event.senderUserId)
+          return { action: "ignored", issueId: issue?.id };
+      }
       return await cancelThread(event, state, marker, config, save, fetchImpl);
+    }
     if (state.cancellation && state.cancellation.phase !== "done") {
       state.ignoredThrough = maxTimestamp(
         state.ignoredThrough,
@@ -141,38 +180,86 @@ export async function routeSlackThreadEvent(
     if (!state.reactionMessages.includes(event.messageTs))
       state.reactionMessages.push(event.messageTs);
     await save();
+    let activeFollowup: DmFollowupBinding | undefined;
     const finish = async (
       action: "created" | "comment_persisted" | "duplicate",
     ): Promise<ThreadRouteResult> => {
-      // 添加和取消清理共用线程锁，避免迟到的启动 reaction 出现在已取消任务上。
-      if (config.slackReactionToken && config.slackReactionName) {
+      if (
+        (event.routeId === "bug" || (event.routeId === "progress" && Boolean(config.slackReactionToken))) &&
+        action !== "duplicate"
+      ) {
         try {
-          await addSlackReaction(
-            config.slackReactionToken,
-            event.channelId,
-            event.messageTs,
-            config.slackReactionName,
-            fetchImpl,
-          );
-        } catch (error) {
-          console.warn("relay_reaction", {
-            eventId: digest(messageKey(event)),
-            reason: "reaction_failed",
-            ...reactionErrorDetails(error),
-          });
+          if (!config.slackReactionToken || !config.slackBotUserId) throw new Error("missing_bot_identity");
+          await addSlackEyes(config.slackReactionToken, event.teamId, config.slackBotUserId,
+            event.channelId, event.messageTs, fetchImpl);
+        } catch {
+          // Receipt is best effort. Never retry completed task delivery for a reaction failure.
+          console.warn("relay_bug_receipt", { eventId: digest(messageKey(event)), reason: "eyes_failed" });
         }
+      }
+      if (
+        event.routeId === "progress" &&
+        action !== "duplicate" &&
+        config.slackReactionToken &&
+        /^D[A-Z0-9]+$/u.test(event.channelId)
+      ) {
+        const dmToken = config.slackReactionToken;
+        // Always re-read latest KV binding so concurrent Done/Archive clicks are never overwritten by stale envelopes.
+        const binding =
+          event.threadTs !== event.messageTs
+            ? await lookupDmFollowupBinding(config.store, event.teamId, event.channelId, event.threadTs, event.senderUserId).catch(() => undefined)
+            : undefined;
+        const tasks: Promise<unknown>[] = [
+          setDmThreadThinkingStatus(dmToken, event.channelId, event.threadTs, binding?.identifier ?? activeFollowup?.identifier ?? "", true, fetchImpl),
+        ];
+        if (binding && binding.cardStatus !== "done" && binding.cardStatus !== "archived") {
+          const followersRaw = await config.store.get(`dm_followup_followers:${binding.multicaIssueId}`).catch(() => null);
+          let otherFollowers: string[] = [];
+          try {
+            const parsed = followersRaw ? JSON.parse(followersRaw) : [];
+            if (Array.isArray(parsed)) {
+              otherFollowers = parsed.filter((u): u is string => typeof u === "string" && u !== binding.clickerId);
+            }
+          } catch {
+            otherFollowers = [];
+          }
+          tasks.push(
+            updateDmFollowupCardVisual(dmToken, binding, "thinking", otherFollowers, fetchImpl).catch(() => {
+              console.warn("[dm-followup] thinking_card_update_failed");
+            }),
+          );
+        }
+        await Promise.allSettled(tasks);
       }
       return { action, issueId: state.issueId };
     };
     const prepare = async (descriptionMarker: string, followup: boolean): Promise<string> => {
       const preparedKey = msgKey + ":envelope";
       const previous = await config.store.get(preparedKey);
-      const envelope = previous
-        ? JSON.parse(previous) as { eventPayload: SlackThreadEvent; replyContext: SlackReplyContext }
-        : { eventPayload: compactEvent(event), replyContext: await getSlackReplyContext(config, fetchImpl) };
+      let envelope: { eventPayload: SlackThreadEvent; replyContext: SlackReplyContext; followupContext?: DmFollowupBinding; dutyContext?: string };
+      if (previous) {
+        envelope = JSON.parse(previous);
+      } else {
+        const followupContext =
+          event.routeId === "progress" && event.threadTs !== event.messageTs
+            ? await lookupDmFollowupBinding(config.store, event.teamId, event.channelId, event.threadTs, event.senderUserId)
+            : undefined;
+        const [replyContext, dutyContext] = await Promise.all([
+          getSlackReplyContext(config, fetchImpl),
+          followupContext ? prefetchDutyContext(config, followupContext.multicaIssueId, fetchImpl) : undefined,
+        ]);
+        envelope = {
+          eventPayload: compactEvent(event),
+          replyContext,
+          ...(followupContext ? { followupContext } : {}),
+          ...(dutyContext ? { dutyContext } : {}),
+        };
+      }
+      if (envelope.followupContext) activeFollowup = envelope.followupContext;
       // Freeze the event, not its role as an Issue or comment: a rejected first
       // create can be overtaken by a follow-up before it is retried.
-      const description = formatTaskDescription(envelope.eventPayload, descriptionMarker, followup, envelope.replyContext);
+      const description = formatTaskDescription(envelope.eventPayload, descriptionMarker, followup,
+        envelope.replyContext, envelope.followupContext, envelope.dutyContext);
       if (!previous)
         await config.store.set(preparedKey, JSON.stringify(envelope), 24 * 60 * 60);
       return description;
@@ -185,10 +272,7 @@ export async function routeSlackThreadEvent(
         state.issueId = existing.id;
         if (!raw) {
           const original = readTaskMessage(existing.description!);
-          if (
-            `${original.teamId}:${original.channelId}:${original.threadTs}` !==
-            threadKey(event)
-          )
+          if (threadKey(original) !== threadKey(event))
             throw new Error("invalid_thread_state");
           state.rootMessageKey = `${original.teamId}:${original.channelId}:${original.messageTs}`;
           if (!state.reactionMessages!.includes(original.messageTs))
