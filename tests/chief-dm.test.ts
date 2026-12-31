@@ -587,3 +587,43 @@ describe("Chief rich detail", () => {
     expect(long.every(p => p.length <= 2800 && p.startsWith("```") && p.endsWith("```"))).toBe(true);
   });
 });
+
+describe("Chief thread reply previews", () => {
+  const draftReply = "已核实，升级完成。";
+  const source = { ...mention, user: "U1", text: "<@UBUG> 请核实", channel_type: "channel" };
+
+  it.each(["", "   ", "@channel", "@here", "@everyone", "<!channel>", "<!here>", "<!everyone>",
+    "<!subteam^S1|team>", "<@U2>", "&lt;!here&gt;", "xoxb-" + "Q".repeat(32), "a".repeat(2901)])(
+    "does not offer unsafe, empty or oversized draft %#", async draft => {
+      const f = fixture();
+      await f.admit(source); await f.consume();
+      await f.report({ id: f.items()[0].id, issueId: "issue-0", revision: 1, tier: "semi", summary: "请核实", draftReply: draft });
+      expect(JSON.stringify(f.slack)).not.toContain("chief_item_send");
+      expect(f.posts.every(x => x.channel === "D1")).toBe(true);
+    });
+
+  it.each([{ is_shared: true, is_ext_shared: false }, { is_shared: undefined }, { is_mpim: true }, { is_im: true }, { is_ext_shared: true }, { is_ext_shared: undefined },
+    { is_pending_ext_shared: true }, { context_team_id: "T2" }, { id: "C2" }, { is_channel: false }])(
+    "fails closed on unsafe or missing room metadata %#", async room => {
+      const f = fixture();
+      f.state.room = room;
+      await f.admit(source); await f.consume();
+      expect((await f.report({ id: f.items()[0].id, issueId: "issue-0", revision: 1, tier: "semi",
+        summary: "请核实", draftReply })).status).toBe(200);
+      expect(f.slack.some(x => x.method === "conversations.info")).toBe(true);
+      expect(JSON.stringify(f.slack)).not.toContain("chief_item_send");
+    });
+
+  it("never offers replies for DM, external ingress or legacy items without provenance", async () => {
+    for (const kind of ["dm", "external", "legacy"]) {
+      const f = fixture();
+      await f.admit(kind === "dm" ? dm : source, kind === "dm" ? auth : { is_ext_shared_channel: kind === "external" });
+      await f.consume();
+      const item = f.items()[0];
+      if (kind === "legacy") await f.ledger.save({ ...item, threadReply: undefined });
+      expect((await f.report({ id: item.id, issueId: "issue-0", revision: 1, tier: "semi",
+        summary: "请核实", draftReply })).status).toBe(200);
+      expect(JSON.stringify(f.slack)).not.toContain("chief_item_send");
+    }
+  });
+});

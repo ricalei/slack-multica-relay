@@ -38,10 +38,10 @@
 
 ## 隔离验收与回滚
 
-1. 在隔离部署使用独立 Slack 测试应用、私有 Multica 项目、KV 与 QStash，核对 RELAY_CONSUMER_URL、回调 URL 与签名。先关闭，复验原 Bug、进度、PR 转发与取消行为。禁止向不可信 Preview 注入生产密钥。
-2. 启用后测试 Owner DM、卡片 thread 追问、频道 @本人和 @组、自己及他人点眼睛、他人私聊和多人私聊。只允许亲自点眼睛的私聊单条消息入账。既有获授权的非 Owner Rbot 支持私聊仍仅进 Bug。未验证成员、访客和未受信 Bot 只落手动卡。黑名单优先。
+1. 在隔离部署使用独立 Slack 测试应用、私有 Multica 项目、KV 与 QStash，核对 RELAY_CONSUMER_URL、回调 URL 与签名。先关闭个人账本，复验仅 Owner 可调用和取消 Bug，进度与 PR 转发保持原行为。禁止向不可信 Preview 注入生产密钥。
+2. 启用后测试 Owner DM、卡片 thread 追问和本人点眼睛入账。其他私聊仅允许 Owner 亲自点眼睛选中的单条消息入账。非 Owner 单独 `@Rbot`、多人私聊 `@Rbot` 或私聊 Rbot 均静默忽略，即使在 Bug 白名单内也不回复、不加表情。同事本人在允许的频道提及 Owner 或前端组时，即使同时 `@Rbot`，也只走原 Review / Chief 链路。验证普通预研和 Router 的 `not_review` 回执都只生成一张 Owner 私聊卡。未验证成员、访客和未受信 Bot 只落手动卡。黑名单优先。
 3. 每条测 QStash 接收、消费、`chief:ledger:*`、Multica Issue、实际 run、回调和 DM 主楼时间戳。复测四按钮、错误用户、伪签名、乱序、网络超时重放、测试凭据阻断和未结查询。确认 draft 仅在本人卡片 thread，原频道零非 PR 写入。补充和交办每一轮创建独立 todo，用事项 ID 和 revision 关联原卡。仅创建 Issue 不代表 run 已启动。
 4. 在获准的隔离 PR / 发版场景验 Router 原有去重、审批与阻塞回写。测试环境不得使用真实业务批准。测试通过再申请上线授权。保持开关关闭直到审批完成。
-5. 回滚可切回前一 Vercel 部署，或设 false 重新部署，同时撤回 Router 回调附加配置。关闭恢复旧 Rbot DM 分流，期间暂停个人 DM 派活。旧队列中的带标记任务将被忽略，不会转作其他路由。不要清 Redis。检查 DLQ、尚未回执的运行及已存在的卡片，核实外部写入后再补偿。账本与幂等记录按最近写入保留 90 天。响应不明时按 marker 回查，无法找到时人工核实，禁止盲重发。
+5. 本版设 `CHIEF_LEDGER_ENABLED=false` 重新部署并撤回 Router 回调附加配置后，个人账本暂停派活。只有通过 Bot 授权和 Bug 准入的 Owner DM 可走 Bug，非 Owner 仍被静默忽略。带 Chief 标记的旧队列任务将被忽略。启用 Bug 路由时，私聊旧包也不能转入 Review。切回前一 Vercel 部署前须核对旧版是否会重新开放非 Owner 权限。不要清 Redis。检查 DLQ、尚未回执的运行及已存在的卡片，核实外部写入后再补偿。账本与幂等记录按最近写入保留 90 天。响应不明时按 marker 回查，无法找到时人工核实，禁止盲重发。
 
 设计参考 [Consigliere 的四档职责](https://github.com/Y-qwq/consigliere/blob/main/runtime/SPEC.md)、[账本及 DM 交互](https://github.com/Y-qwq/consigliere/blob/main/runtime/slack/ingress/LEDGER.md) 和[密钥模式](https://github.com/Y-qwq/consigliere/blob/main/runtime/tools/secret_scan.py)。

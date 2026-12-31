@@ -19,7 +19,6 @@ interface ChiefFile {
   ownerDm?: boolean;
 }
 type Attachment = Partial<Record<"title" | "text" | "fallback" | "from_url" | "original_url" | "channel_id" | "ts", string>>;
-
 export interface Source {
   entryType: "pr_review" | "mention" | "eyes" | "dm" | "release";
   channelId: string;
@@ -30,6 +29,7 @@ export interface Source {
   files?: ChiefFile[];
   attachments?: Attachment[];
   manualOnly: boolean;
+  threadReply?: "eligible" | "sending" | { failedRevision: number; error: string } | { sentRevision: number; sentDraftHash: string; ts: string; permalink: string };
   blocked?: boolean;
 }
 export interface LedgerItem extends Source, Pick<ChiefResult, "summary" | "draftReply" | "details"> {
@@ -42,8 +42,8 @@ export interface LedgerItem extends Source, Pick<ChiefResult, "summary" | "draft
   status: Status;
   progressStage?: string;
   progressAt?: string;
-  dmChannelId?: string;
-  dmMessageTs?: string;
+  dmChannelId?: string; dmMessageTs?: string;
+  replyPreview?: string;
   multicaIssueId?: string;
   notes: string[];
   createdAt: string;

@@ -33,7 +33,7 @@ import { UpstashThreadStore } from "./thread-store.js";
 import { enqueue } from "./queue.js";
 import { handleSentryBatchResolve } from "./sentry-batch-resolve.js";
 import { handleDmCardEnrich } from "./dm-card-enrich.js";
-import { canLogBot, acceptPersonal, tagPersonal, consumePersonal, deliverReviewOrChief, personalAdmitted } from "./chief.js";
+import { allowedChannel, canLogBot, acceptPersonal, tagPersonal, consumePersonal, deliverReviewOrChief, personalAdmitted } from "./chief.js";
 import { ChiefLedger } from "./chief-ledger.js";
 import { compactEvent } from "./task-presentation.js";
 
@@ -108,6 +108,10 @@ function routeTarget(config: RelayConfig): string {
     config.multicaProjectId, target.type, target.id, threadScopeId(config)]));
 }
 function admitted(event: SlackThreadEvent, config: RelayConfig): boolean {
+  if (event.routeId === "bug" && event.senderUserId !== config.ownerSlackUserId) return false;
+  const isDm = isDirectMessageChannel(event.channelId);
+  // Queued messages without a route predate route selection and default to Review.
+  if (config.bugRoute && isDm && (event.routeId === "review" || event.routeId === undefined)) return false;
   if (event.taskType === "release_approval") {
     if (
       event.teamId !== config.teamId ||
@@ -136,9 +140,7 @@ function admitted(event: SlackThreadEvent, config: RelayConfig): boolean {
     );
   }
   if (event.senderType === "bot") return isBotMessageAdmitted(event, config) || canLogBot(event, config);
-  const isDmBot =
-    isDirectMessageChannel(event.channelId) &&
-    (event.routeId === "bug" || event.routeId === "progress");
+  const isDmBot = isDm && (event.routeId === "bug" || event.routeId === "progress");
   const mentionOk =
     (isDmBot &&
       event.mention?.type === "user" &&
@@ -380,33 +382,24 @@ export async function acceptSlack(
     (source === "progress" && event.type !== "app_mention" && !(isAuthorizedProgressDm && event.type === "message"))
   )
     return json({ action: "ignored" });
-  const isAuthorizedBugDm =
-    source === "primary" &&
-    isDm &&
-    Boolean(config.bugRoute) &&
-    hasBotAuthorization(body, config.bugRoute!.botUserId);
-  const routeId =
-    source === "progress"
-      ? "progress"
-      : config.bugRoute &&
-          (isDm
-            ? isAuthorizedBugDm
-            : Boolean(findTargetMention(event.text as string, new Set([config.bugRoute.botUserId]), new Set())))
-        ? "bug"
-        : "review";
+  const bug = source === "primary" ? config.bugRoute : undefined;
+  // Without bot authorization a private message must not fall through to Review.
+  if (bug && isDm && !hasBotAuthorization(body, bug.botUserId))
+    return json({ action: "ignored", reason: "not_addressed" });
+  const bugMention = bug && (isDm
+    ? { type: "user" as const, id: bug.botUserId }
+    : findTargetMention(event.text as string, new Set([bug.botUserId]), new Set()));
+  const targetMention = findTargetMention(event.text as string, config.targetUserIds, config.targetSubteamIds);
+  // A coworker's channel mention of the Owner or team remains independent of Rbot.
+  const coMention = bugMention && targetMention && isHuman && event.user !== config.ownerSlackUserId &&
+    allowedChannel(event.channel, event.channel_type, config);
+  const routeId = source === "progress" ? "progress" : bugMention && !coMention ? "bug" : "review";
   if (isBot && routeId !== "review") return json({ action: "ignored" });
   if (source === "primary") config = routeConfig(routeId, config)!;
-  const mention =
-    findTargetMention(
-      event.text as string,
-      config.targetUserIds,
-      config.targetSubteamIds,
-    ) ??
-    (isAuthorizedBugDm && routeId === "bug" && config.bugRoute
-      ? { type: "user" as const, id: config.bugRoute.botUserId }
-      : isAuthorizedProgressDm && routeId === "progress" && config.progressRoute
-        ? { type: "user" as const, id: config.progressRoute.botUserId }
-        : undefined);
+  const mention = routeId === "bug" ? bugMention : targetMention ??
+    (isAuthorizedProgressDm && routeId === "progress" && config.progressRoute
+      ? { type: "user" as const, id: config.progressRoute.botUserId }
+      : undefined);
   if (!mention) return json({ action: "ignored", reason: "not_addressed" });
   const botFields = isBot ? {
     routeId,

@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { acceptSlack, consumeQueue } from "../src/http.js";
+import { env as chiefEnv } from "./chief-fixture.js";
 
 vi.mock("@upstash/qstash", () => ({ Receiver: class { verify = async () => true; } }));
 afterEach(() => vi.restoreAllMocks());
@@ -15,7 +16,7 @@ const env = {
   QSTASH_CURRENT_SIGNING_KEY: "test", QSTASH_NEXT_SIGNING_KEY: "test",
   RELAY_CONSUMER_URL: "https://relay.test/api/queue/consume",
 };
-const root = { type: "message", channel: "C1", user: "U2", ts: "100.000001", text: "<@UBUG> investigate" };
+const root = { type: "message", channel: "C1", user: "U1", ts: "100.000001", text: "<@UBUG> investigate" };
 function request(
   event: unknown,
   signingSecret = "test",
@@ -107,7 +108,8 @@ function fixture(options: { beforeAuth?: () => void; reactionFailure?: string; i
       fetcher,
       "progress",
     );
-  const consume = async (body: unknown, config: NodeJS.ProcessEnv = env) => consumeQueue(new Request(env.RELAY_CONSUMER_URL, { method: "POST", body: JSON.stringify(body) }), config, fetcher);
+  const consume = (body: unknown, config: NodeJS.ProcessEnv = env, fetchImpl = fetcher) =>
+    consumeQueue(new Request(env.RELAY_CONSUMER_URL, { method: "POST", body: JSON.stringify(body) }), config, fetchImpl);
   return { queued, kv, issues, comments, runs, slackActors, reactionAdds, reactions, fetcher, admit, admitProgress, consume,
     loseCreateResponse() { loseCreate = true; hideSearch = true; },
     restoreSearch() { loseCreate = false; hideSearch = false; },
@@ -241,15 +243,15 @@ describe("Bug and Review routes", () => {
     expect((await f.admit(root, { ...env, MULTICA_BUG_AGENT_ID: "" })).status).toBe(500);
     expect(f.queued).toHaveLength(0);
   });
-  it.each(["U1", "U2"])("allows owner/requester %s to cancel Bug work using Bot cleanup", async user => {
+  it("allows only the Owner to cancel Bug work using Bot cleanup", async () => {
     const f = fixture(); await f.admit(root); await f.consume(f.queued[0]?.body);
-    await f.admit({ ...root, user, ts: "102.000001", thread_ts: root.ts, text: "<@UBUG> 取消" });
+    await f.admit({ ...root, ts: "102.000001", thread_ts: root.ts, text: "<@UBUG> 取消" });
     expect(await (await f.consume(f.queued[1]?.body)).json()).toMatchObject({ action: "cancelled" });
     expect(f.runs[0].status).toBe("cancelled");
     expect(f.slackActors.length).toBeGreaterThan(0);
     expect(new Set(f.slackActors)).toEqual(new Set(["Bearer bug-token"]));
   });
-  it("keeps requester cancellation retryable until an ambiguous create is recovered", async () => {
+  it("keeps Owner cancellation retryable until an ambiguous create is recovered", async () => {
     const f = fixture(); f.loseCreateResponse();
     await f.admit(root); expect((await f.consume(f.queued[0]?.body)).status).toBe(503);
     await f.admit({ ...root, ts: "102.000001", thread_ts: root.ts, text: "<@UBUG> cancel" });
@@ -262,6 +264,65 @@ describe("Bug and Review routes", () => {
     expect(await (await f.consume(f.queued[1]?.body)).json()).toMatchObject({ action: "cancelled" });
     expect(f.issues).toHaveLength(1); expect(f.runs[0].status).toBe("cancelled");
   });
+  it.each(["awaiting run", "before cancel", "lost receipt", "cleanup"])("resumes an old Bug cancellation as Owner only (%s)", async failure => {
+    const f = fixture();
+    // Generate real persisted state for a previously authorized U2, then enforce U1 as Owner.
+    const prior = { ...env, RELAY_OWNER_SLACK_USER_ID: "U2" };
+    const current = { ...chiefEnv, ...env };
+    const command = { ...root, thread_ts: root.ts, text: "<@UBUG> 取消" };
+    await f.admit({ ...root, user: "U2" }, prior);
+    await f.consume(f.queued[0]!.body, prior);
+    await f.admit({ ...command, user: "U2", ts: "102.000001" }, prior);
+    const pending = f.queued[1]!.body;
+    const interrupted: typeof fetch = async (input, init) => {
+      if (failure === "awaiting run" && String(input).endsWith("/task-runs")) return Response.json([]);
+      const cancel = String(input).endsWith("/cancel");
+      if ((failure === "before cancel" && cancel) || (failure === "cleanup" && String(input).endsWith("/reactions.remove")))
+        throw new Error("request interrupted");
+      const response = await f.fetcher(input, init);
+      if (failure === "lost receipt" && cancel) throw new Error("response lost");
+      return response;
+    };
+    expect((await f.consume(pending, prior, interrupted)).status).toBe(503);
+    const thread = [...f.kv.keys()].find(key => key.includes(":thread:"))!;
+    const cancellation = () => JSON.parse(f.kv.get(thread)!).cancellation;
+    expect(cancellation().phase).toBe(failure === "cleanup" ? "cleaning" : "cancelling");
+    expect(cancellation().runIds).toEqual(failure === "awaiting run" ? undefined : ["run-1"]);
+    const alreadyCancelled = failure === "lost receipt" || failure === "cleanup";
+    expect(f.runs[0].status).toBe(alreadyCancelled ? "cancelled" : "running");
+    expect(f.reactions.size).toBe(1);
+    const replay = vi.fn(f.fetcher);
+    expect(await (await f.consume(pending, current, replay)).json()).toMatchObject({ action: "ignored", reason: "policy_changed" });
+    expect(replay).not.toHaveBeenCalled();
+    await f.admit({ ...command, ts: "103.000001" }, current);
+    const ownerCancel = f.queued[2]!.body;
+    expect(ownerCancel).toMatchObject({ senderUserId: "U1", routeId: "bug", operation: "cancel" });
+    expect(await (await f.consume(ownerCancel, current, replay)).json()).toMatchObject({ action: "cancelled" });
+    expect(cancellation()).toMatchObject({ phase: "done", outcome: "cancelled" });
+    expect(f.runs[0].status).toBe("cancelled");
+    expect(f.reactions.size).toBe(0);
+    expect(await (await f.consume(ownerCancel, current, replay)).json()).toMatchObject({ action: "ignored" });
+    expect(replay.mock.calls.filter(([url]) => String(url).endsWith("/cancel"))).toHaveLength(alreadyCancelled ? 0 : 1);
+    expect(f.issues).toHaveLength(1);
+  });
+  it.each([true, false])("rejects old Review DMs before any external call with route metadata=%s", async routed => {
+    const f = fixture();
+    const config = { ...env, SLACK_ALLOWED_CHANNEL_IDS: "all", CHIEF_LEDGER_ENABLED: "false" };
+    const event = { ...root, channel: "D2", channel_type: "im", user: "U2", text: "<@UBUG> <@U1> help" };
+    const userOnly = request(event, "test", "/api/slack/events", [{ user_id: "U1", is_bot: false }]);
+    expect(await (await acceptSlack(userOnly, config, f.fetcher)).json()).toMatchObject({ action: "ignored" });
+    expect(f.queued).toEqual([]);
+    // Use the real Review target fingerprint, then reproduce the old DM payload on both queue formats.
+    await f.admit({ ...root, user: event.user, text: event.text }, config);
+    const { routeId, routeTarget, ...legacy } = f.queued[0]!.body;
+    expect(routeId).toBe("review");
+    const job = { ...legacy, channelId: event.channel, ...(routed ? { routeId, routeTarget } : {}) };
+    const fetcher = vi.fn(f.fetcher);
+    const response = await f.consume(job, config, fetcher);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ action: "ignored", reason: "policy_changed" });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
   it("reuses legacy Review state when the queued payload has no route metadata", async () => {
     const f = fixture(); await f.admit({ ...root, text: "<@U1> review" });
     const { routeId, routeTarget, ...legacy } = f.queued[0]!.body;
@@ -269,35 +330,38 @@ describe("Bug and Review routes", () => {
     expect(await (await f.consume(f.queued[0]!.body)).json()).toMatchObject({ action: "duplicate" });
     expect(f.issues).toHaveLength(1);
   });
-  it("rejects a different requester's cancellation without poisoning later messages", async () => {
+  it("drops a non-Owner cancellation before enqueue without poisoning later messages", async () => {
     const f = fixture(); await f.admit(root); await f.consume(f.queued[0]?.body);
-    await f.admit({ ...root, user: "U3", ts: "102.000001", thread_ts: root.ts, text: "<@UBUG> cancel" });
-    expect(await (await f.consume(f.queued[1]?.body)).json()).toMatchObject({ action: "ignored" });
+    const cancel = { ...root, user: "U3", ts: "102.000001", thread_ts: root.ts, text: "<@UBUG> cancel" };
+    expect(await (await f.admit(cancel)).json()).toMatchObject({ action: "ignored" });
+    expect(f.queued).toHaveLength(1);
     expect(f.runs[0].status).toBe("running");
     await f.admit({ ...root, ts: "103.000001", thread_ts: root.ts, text: "<@UBUG> extra detail" });
-    expect(await (await f.consume(f.queued[2]?.body)).json()).toMatchObject({ action: "comment_persisted" });
+    expect(await (await f.consume(f.queued[1]?.body)).json()).toMatchObject({ action: "comment_persisted" });
   });
-  it("restricts Bug route senders via SLACK_BUG_ALLOWED_SENDER_IDS without blocking Review senders", async () => {
+  it("requires Owner identity in addition to the Bug allowlist without blocking Review senders", async () => {
     const restrictedEnv = { ...env, SLACK_ALLOWED_SENDER_IDS: "all", SLACK_BUG_ALLOWED_SENDER_IDS: "U1,U2" };
     const f = fixture();
-    expect(await (await f.admit({ ...root, user: "U3" }, restrictedEnv)).json())
-      .toMatchObject({ action: "ignored", reason: "not_allowed" });
-    expect(await (await f.admit({ ...root, user: "U3", text: "<@UBUG> cancel" }, restrictedEnv)).json())
+    for (const user of ["U2", "U3"]) {
+      expect(await (await f.admit({ ...root, user }, restrictedEnv)).json())
+        .toMatchObject({ action: "ignored", reason: "not_allowed" });
+    }
+    expect(await (await f.admit(root, { ...env, SLACK_BUG_ALLOWED_SENDER_IDS: "U2" })).json())
       .toMatchObject({ action: "ignored", reason: "not_allowed" });
     expect(await (await f.admit({ ...root, user: "U3", text: "<@U1> review" }, restrictedEnv)).json())
       .toMatchObject({ action: "accepted" });
-    expect(await (await f.admit({ ...root, user: "U2", ts: "101.000001" }, restrictedEnv)).json())
+    expect(await (await f.admit({ ...root, ts: "101.000001" }, restrictedEnv)).json())
       .toMatchObject({ action: "accepted" });
     expect(f.queued.map(x => [x.body.routeId, x.body.senderUserId])).toEqual([
-      ["review", "U3"], ["bug", "U2"],
+      ["review", "U3"], ["bug", "U1"],
     ]);
     expect(await (await f.consume(f.queued[1]!.body, restrictedEnv)).json()).toMatchObject({ action: "created" });
   });
   it("enforces tightened SLACK_BUG_ALLOWED_SENDER_IDS during queue consumption and fails closed on invalid IDs", async () => {
     const f = fixture();
-    await f.admit({ ...root, user: "U3" });
+    await f.admit(root);
     expect(f.queued).toHaveLength(1);
-    const tightened = { ...env, SLACK_BUG_ALLOWED_SENDER_IDS: "U1,U2" };
+    const tightened = { ...env, SLACK_BUG_ALLOWED_SENDER_IDS: "U2" };
     expect(await (await f.consume(f.queued[0]!.body, tightened)).json())
       .toMatchObject({ action: "ignored", reason: "policy_changed" });
     expect(f.issues).toHaveLength(0);
@@ -318,7 +382,7 @@ const progressEnv = {
 describe("rica-intern route", () => {
   it("isolates a progress mention from Rbot and Review in the same thread", async () => {
     const f = fixture();
-    const mentioned = { ...root, type: "app_mention", text: "<@UPROGRESS> 哪些需要补证" };
+    const mentioned = { ...root, user: "U2", type: "app_mention", text: "<@UPROGRESS> 哪些需要补证" };
     expect(await (await f.admitProgress(mentioned, progressEnv)).json()).toMatchObject({ action: "accepted" });
     expect(f.queued[0]?.body).toMatchObject({ routeId: "progress", taskType: "progress_update" });
     await f.admit({ ...root, type: "app_mention" }, progressEnv);
@@ -355,8 +419,8 @@ describe("rica-intern route", () => {
       SLACK_PROGRESS_ALLOWED_SENDER_IDS: "U1",
     };
 
-    // 1. Rbot DM without @mention from allowed sender U2 WITH bot authorization -> accepted & created
-    const rbotDm = { ...root, channel: "D12345", channel_type: "im", user: "U2", text: "帮我查下这个退款报错" };
+    // 1. With Chief disabled, only the Owner can use the authorized Rbot DM fallback.
+    const rbotDm = { ...root, channel: "D12345", channel_type: "im", text: "帮我查下这个退款报错" };
     const rbotReq = request(rbotDm, "test", "/api/slack/events", [{ is_bot: true, user_id: "UBUG" }]);
     expect(await (await acceptSlack(rbotReq, dmEnv, f.fetcher)).json()).toMatchObject({ action: "accepted" });
     expect(f.queued[0]?.body).toMatchObject({ routeId: "bug", taskType: "bug_resolver", mention: { type: "user", id: "UBUG" } });

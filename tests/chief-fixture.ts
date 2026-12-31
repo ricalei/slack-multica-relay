@@ -42,7 +42,8 @@ export function fixture(overrides: NodeJS.ProcessEnv = {}) {
   const kv = new Map<string, string>();
   const state = { bot: "UBUG", dmUser: "U1", member: true, loseIssue: false, issueError: 0,
     runStatus: "queued", firstStatus: "", hideRuns: false, loseComment: false, commentError: 0, updateError: 0, loseCard: false, reactionFailure: "",
-    reactionsGetError: "",
+    replyResponse: undefined as Response | undefined, failReceipt: false,
+    reactionsGetError: "", room: {} as Record<string, unknown>, failCardUpdate: false,
     original: { ...mention, text: "私聊消息", thread_ts: "90.001" } as Record<string, unknown> };
   const fetcher: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
@@ -58,6 +59,7 @@ export function fixture(overrides: NodeJS.ProcessEnv = {}) {
       if (op === "GET") return Response.json({ result: kv.get(key) ?? null });
       if (op === "SET") {
         if (body.includes("NX") && kv.has(key)) return Response.json({ result: null });
+        if (state.failReceipt && value.includes('"sentRevision"')) throw new Error("receipt unavailable");
         kv.set(key, value); return Response.json({ result: "OK" });
       }
       if (op === "EVAL") {
@@ -73,10 +75,16 @@ export function fixture(overrides: NodeJS.ProcessEnv = {}) {
       if (method === "auth.test") return Response.json({ ok: true, team_id: "T1", user_id: state.bot, bot_id: "BBOT" });
       if (method === "users.info") return Response.json({ ok: true, user: { id: url.searchParams.get("user"),
         team_id: state.member ? "T1" : "T2", is_bot: false } });
+      if (method === "conversations.info") return Response.json({ ok: true, channel: {
+        id: url.searchParams.get("channel"), is_channel: true, is_im: false, is_mpim: false,
+        is_shared: false, is_ext_shared: false, context_team_id: "T1", ...state.room,
+      } });
+      if (method === "chat.update" && state.failCardUpdate) throw new Error("update timeout");
       if (method === "conversations.open") return Response.json({ ok: true, channel: { id: "D1", user: state.dmUser } });
       if (method === "conversations.history" || method === "conversations.replies")
         return Response.json({ ok: true, messages: posts });
       if (method === "chat.postMessage") {
+        if (state.replyResponse && body.channel !== "D1") return state.replyResponse.clone();
         const post = { ...body, ts: String(500 + posts.length) + ".001", user: "UBUG" };
         posts.push(post);
         if (state.loseCard) { state.loseCard = false; throw new Error("timeout"); }

@@ -1,16 +1,31 @@
 import type { RelayConfig } from "./config.js";
 import { type ChiefLedger, type ChiefResult, type LedgerItem, cardSummary, finished, safePrUrls, tsPattern, unsafeOwnerText } from "./chief-ledger.js";
 import { assertSafe, hasSecret } from "./secret-scan.js";
+import { compareTimestamp } from "./cancellation.js";
 import { digest } from "./thread-router.js";
 
 interface SlackResponse {
   team_id?: string;
   user_id?: string;
   bot_id?: string;
-  channel?: string | { id?: string; user?: string };
+  channel?: string | { id?: string; user?: string; is_channel?: boolean; is_group?: boolean;
+    is_im?: boolean; is_mpim?: boolean; is_shared?: boolean; is_ext_shared?: boolean; is_pending_ext_shared?: boolean;
+    is_archived?: boolean; context_team_id?: string };
   ts?: string;
   ok?: boolean;
+  error?: string;
   messages?: { ts: string; user: string; blocks?: { block_id?: string }[] }[];
+}
+
+const replyErrors = new Map([
+  ["not_in_channel", "Rbot 不在目标频道"], ["channel_not_found", "找不到目标频道"],
+  ["is_archived", "目标频道已归档"], ["missing_scope", "Rbot 缺少发送权限"],
+  ["restricted_action", "频道限制发帖"], ["msg_too_long", "消息过长"],
+  ["http_rejected", "Slack 拒绝了发送请求"],
+]);
+
+class ReplyRejected extends Error {
+  constructor(readonly code: string) { super("reply_rejected"); }
 }
 
 async function slack(c: RelayConfig, method: string, body: Record<string, unknown>, fetchImpl: typeof fetch) {
@@ -24,10 +39,16 @@ async function slack(c: RelayConfig, method: string, body: Record<string, unknow
     headers: { authorization: "Bearer " + c.chief!.botToken, "content-type": "application/json; charset=utf-8" },
     body: read ? undefined : serialized, signal: AbortSignal.timeout(method === "assistant.threads.setStatus" ? 900 : 2000),
   });
-  if (!response.ok) throw new Error("slack_unavailable");
-  const result = await response.json() as SlackResponse;
-  if (result.ok === false) throw new Error("slack_rejected");
-  if (result.ok !== true) throw new Error("slack_unavailable");
+  const reply = method === "chat.postMessage" && /^[CG]/u.test(String(body.channel));
+  const refused = reply && [400, 401, 403, 404, 405, 413, 415, 422, 429].includes(response.status);
+  if (!response.ok && !refused) throw new Error("slack_unavailable");
+  // A definite HTTP rejection does not depend on Slack returning a JSON error body.
+  const result = (refused ? await response.json().catch(() => null) : await response.json()) as SlackResponse | null;
+  if (reply && (refused || result?.ok === false) && result?.error && replyErrors.has(result.error))
+    throw new ReplyRejected(result.error);
+  if (refused) throw new ReplyRejected("http_rejected");
+  if (result?.ok === false) throw new Error("slack_rejected");
+  if (result?.ok !== true) throw new Error("slack_unavailable");
   return result;
 }
 
@@ -93,7 +114,104 @@ function cardLinks(item: LedgerItem, c?: RelayConfig) {
   return { type: "context", elements: [mrkdwn(links.join(" · ") || "查看原消息")] };
 }
 
-export function card(item: LedgerItem, c?: RelayConfig) {
+// Only authenticated channel messages opt in at ingress. Older ledger rows have no provenance.
+function replyHash(item: LedgerItem, c: RelayConfig): string | undefined {
+  const { channelId, threadTs, messageTs, draftReply, threadReply } = item;
+  if (!threadReply || threadReply === "sending" || item.blocked || item.manualOnly ||
+      item.executor !== "chief" || item.entryType !== "mention" || !item.resultHash ||
+      !["awaiting_approval", "awaiting_owner"].includes(item.status) ||
+      !/^[CG][A-Z0-9]+$/u.test(channelId) || c.blockedChannelIds.has(channelId) ||
+      (!c.allowAllChannels && !c.allowedChannelIds.has(channelId)) || c.blockedSenderIds.has(item.requesterId) ||
+      !tsPattern.test(threadTs) || !tsPattern.test(messageTs) || compareTimestamp(threadTs, messageTs) > 0 ||
+      item.id !== digest([c.teamId, channelId, messageTs].join(":")) ||
+      !draftReply?.trim() || draftReply.length > 2900 || unsafeOwnerText(draftReply, c) ||
+      /@|<!|<#|&lt;!|[\u202a-\u202e\u2066-\u2069]/iu.test(draftReply)) return;
+  const hash = digest(draftReply);
+  if (threadReply === "eligible") return hash;
+  if ("failedRevision" in threadReply) return threadReply.failedRevision < item.revision ? hash : undefined;
+  if (threadReply.sentRevision < item.revision && threadReply.sentDraftHash !== hash) return hash;
+}
+
+// Bind the confirmed preview to both the original thread and its specific Owner card.
+function previewKey(item: LedgerItem, hash: string) {
+  return digest(JSON.stringify([item.id, item.revision, hash, item.channelId, item.threadTs, item.dmChannelId, item.dmMessageTs]));
+}
+
+// Slack Connect membership can change between the preview and the click.
+async function internalRoom(c: RelayConfig, channel: string, fetchImpl: typeof fetch) {
+  try {
+    const { channel: room } = await slack(c, "conversations.info", { channel }, fetchImpl);
+    return typeof room === "object" && room.id === channel && (room.is_channel === true || room.is_group === true) &&
+      room.is_im === false && room.is_mpim === false && room.is_shared === false && room.is_ext_shared === false &&
+      !room.is_pending_ext_shared && !room.is_archived && (!room.context_team_id || room.context_team_id === c.teamId);
+  } catch {
+    return false;
+  }
+}
+
+export async function sendThreadReply(c: RelayConfig, ledger: ChiefLedger, item: LedgerItem,
+  draftHash: string, fetchImpl: typeof fetch) {
+  const ignored = () => Response.json({ action: "ignored" });
+  if (!item.draftReply || digest(item.draftReply) !== draftHash || item.blocked) return ignored();
+  const pending = item.threadReply === "sending";
+  const receipt = item.threadReply;
+  const settled = typeof receipt === "object" &&
+    ("failedRevision" in receipt ? receipt.failedRevision : receipt.sentRevision) === item.revision;
+  if (!pending && !settled && (replyHash(item, c) !== draftHash ||
+      item.replyPreview !== previewKey(item, draftHash))) return ignored();
+  if (await openOwnerDm(c, fetchImpl) !== item.dmChannelId) return ignored();
+  if (pending || settled) {
+    // A retry after a failed chat.update repairs the DM only.
+    await updateProgressCard(c, item, fetchImpl);
+    return ignored();
+  }
+  if (!await internalRoom(c, item.channelId, fetchImpl)) {
+    item.replyPreview = undefined;
+    await ledger.save(item);
+    await updateProgressCard(c, item, fetchImpl);
+    return ignored();
+  }
+  const body = { channel: item.channelId, thread_ts: item.threadTs, text: item.draftReply,
+    mrkdwn: false, parse: "none", link_names: false, unfurl_links: false, unfurl_media: false,
+    blocks: [{ type: "section", text: plain(item.draftReply) }] };
+  assertSafe(JSON.stringify(body), c);
+  // The caller holds the item lock. Persist uncertainty before the only external POST.
+  item.replyPreview = undefined;
+  item.threadReply = "sending";
+  await ledger.save(item);
+  const result = await slack(c, "chat.postMessage", body, fetchImpl)
+    .catch(error => error instanceof ReplyRejected ? error : undefined);
+  if (result instanceof ReplyRejected) {
+    item.threadReply = { failedRevision: item.revision, error: result.code };
+    await ledger.save(item);
+    await updateProgressCard(c, item, fetchImpl);
+    return Response.json({ action: "rejected" });
+  }
+  if (result?.channel !== item.channelId || !result.ts || !tsPattern.test(result.ts)) {
+    await updateProgressCard(c, item, fetchImpl);
+    return Response.json({ action: "unknown" });
+  }
+  const permalink = `https://slack.com/archives/${item.channelId}/p${result.ts.replace(".", "")}?thread_ts=${item.threadTs}&cid=${item.channelId}`;
+  item.threadReply = { sentRevision: item.revision, sentDraftHash: draftHash, ts: result.ts, permalink };
+  await ledger.save(item);
+  await updateProgressCard(c, item, fetchImpl);
+  return Response.json({ action: "sent" });
+}
+
+function replyNotice(item: LedgerItem) {
+  const receipt = item.threadReply;
+  if (receipt === "sending") return "原帖发送结果未知，请核查原帖，勿重复发送。";
+  if (typeof receipt !== "object") return "";
+  if ("failedRevision" in receipt) {
+    if (receipt.failedRevision !== item.revision) return "";
+    return `未发回原帖：${replyErrors.get(receipt.error) ?? "发送被拒绝"}。处理后请补充说明，重新预览确认。`;
+  }
+  return slackPermalink.test(receipt.permalink) ? `<${receipt.permalink}|已发回原帖>（第 ${receipt.sentRevision} 轮）` : "";
+}
+
+export function card(item: LedgerItem, c?: RelayConfig, verifiedRoom = false) {
+  const hash = c && verifiedRoom ? replyHash(item, c) : undefined;
+  const notice = replyNotice(item);
   const title = titles[item.entryType] + " · " + labels[item.status];
   const heading = `${icons[item.status]} *${title}*  \`${item.tier}\``;
   const summary = item.blocked ? "敏感内容已拦截，请手动处理。" : cardSummary(item.summary, c) ?? "敏感内容已拦截";
@@ -105,14 +223,17 @@ export function card(item: LedgerItem, c?: RelayConfig) {
   const actions = [
     ["done", "我已办完"], ["dismiss", "忽略归档"], ["revise", "补充说明"], ["handoff", "交给助理"],
   ].filter(([key]) => !item.blocked || key === "done" || key === "dismiss");
+  if (hash) actions.push(["send", "发回原帖"]);
   if (running && item.multicaIssueId && /^[\w-]{1,100}$/u.test(item.multicaIssueId)) actions.push(["status", "🔄 查状态"]);
   return {
     text: title + " · " + item.tier,
     blocks: [
       { type: "section", block_id: "chief_" + item.id, text: mrkdwn(heading + "\n" + summary + progress) },
       cardLinks(item, c),
+      ...(notice ? [{ type: "section", text: mrkdwn(notice) }] : []),
+      ...(hash ? [{ type: "section", text: plain("发回原帖预览（仅发送以下正文）\n" + item.draftReply) }] : []),
       ...(finished(item) ? [] : [{ type: "actions", elements: actions.map(([key, label]) => ({
-        type: "button", action_id: "chief_item_" + key, text: plain(label), value: item.id + ":" + item.revision,
+        type: "button", action_id: "chief_item_" + key, text: plain(label), value: item.id + ":" + item.revision + (key === "send" ? ":" + hash : ""),
       })) }]),
       { type: "divider" },
     ],
@@ -338,7 +459,9 @@ export async function syncCard(c: RelayConfig, ledger: ChiefLedger, item: Ledger
   const channel = await openOwnerDm(c, fetchImpl);
   if (item.dmChannelId && channel !== item.dmChannelId) throw new Error("invalid_owner_dm");
   item.dmChannelId = channel;
-  const body = { channel, ...card(item, c), unfurl_links: false, unfurl_media: false };
+  const hash = replyHash(item, c);
+  const verifiedRoom = !!hash && await internalRoom(c, item.channelId, fetchImpl);
+  const body = { channel, ...card(item, c, verifiedRoom), unfurl_links: false, unfurl_media: false };
   if (!item.dmMessageTs) {
     const recovering = !!item.posting;
     item.dmMessageTs = await postOnce(c, ledger, item, "chief_" + item.id, body, fetchImpl);
@@ -348,6 +471,11 @@ export async function syncCard(c: RelayConfig, ledger: ChiefLedger, item: Ledger
     if (recovering) await slack(c, "chat.update", { ...body, ts: item.dmMessageTs }, fetchImpl);
   } else {
     await slack(c, "chat.update", { ...body, ts: item.dmMessageTs }, fetchImpl);
+  }
+  const preview = verifiedRoom && hash ? previewKey(item, hash) : undefined;
+  if (preview !== item.replyPreview) {
+    item.replyPreview = preview;
+    await ledger.save(item);
   }
   const text = detailText(item);
   const key = "detail_" + digest([item.id, item.revision, text].join(":"));

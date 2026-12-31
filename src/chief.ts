@@ -2,7 +2,7 @@ import { createHmac } from "node:crypto";
 import type { RelayConfig } from "./config.js";
 import { ChiefLedger, applyAction, chiefTarget, finished, idPattern, messageContext, newItem, tsPattern, unsafeOwnerText,
   closeChiefIssue, deliverChiefRound, recoverChiefIssue, type LedgerItem, type OwnerAction, type Source } from "./chief-ledger.js";
-import { openOwnerDm, recoverParent, setThreadStatus, showThreadStatus, syncCard } from "./chief-dm.js";
+import { openOwnerDm, recoverParent, sendThreadReply, setThreadStatus, showThreadStatus, syncCard } from "./chief-dm.js";
 import { enqueue } from "./queue.js";
 import { addSlackEyes } from "./reaction.js";
 import { isBotReportMessage, isBotMessageAdmitted, extractBotIdentity, hasGitHubPrUrl, hasGitHubPrUrlInMessage, isSupportedMessage, isUserId, findTargetMention, isCancelCommand } from "./mentions.js";
@@ -100,7 +100,7 @@ async function resolveOwnerDm(c: RelayConfig, fetchImpl: typeof fetch) {
   return id;
 }
 
-function allowedChannel(channel: unknown, type: unknown, c: RelayConfig): channel is string {
+export function allowedChannel(channel: unknown, type: unknown, c: RelayConfig): channel is string {
   return typeof channel === "string" && /^[CG][A-Z0-9]+$/u.test(channel) &&
     type !== "im" && type !== "mpim" && (!channel.startsWith("G") || type === "group") &&
     (c.allowAllChannels || c.allowedChannelIds.has(channel)) && !c.blockedChannelIds.has(channel);
@@ -126,7 +126,7 @@ export async function acceptPersonal(body: Record<string, unknown>, e: Record<st
     const authorized = auths.some(a =>
       record(a) && a.is_bot === true && a.user_id === bot && (!a.team_id || a.team_id === c.teamId));
     if (body.team_id !== c.teamId || (e.channel_type && e.channel_type !== "im")) return skipDm("invalid_context");
-    // Other users' bot-authorized support DMs keep the existing Bug route and allowlist.
+    // Authorized non-Owner DMs still pass through the shared Bug admission check.
     if (e.user !== owner) return authorized ? undefined : skipDm("missing_bot_auth");
     if (e.type !== "message" || !isSupportedMessage(e) || !ts(e.ts) ||
         (e.thread_ts !== undefined && !ts(e.thread_ts)) || c.blockedChannelIds.has(channel)) return skipDm("invalid_message");
@@ -144,7 +144,7 @@ export async function acceptPersonal(body: Record<string, unknown>, e: Record<st
     }
   } else {
     if (typeof channel === "string" && channel.startsWith("D")) return skipDm("invalid_channel");
-    if (addressed && e.user !== owner) return; // Existing allowlisted Bug route.
+    if (addressed && e.user !== owner) return; // The primary handler checks for a separate channel mention.
     if (!addressed) {
       if (e.channel_type === "im" || e.channel_type === "mpim" ||
           (typeof channel === "string" && channel.startsWith("G") && e.channel_type !== "group")) return ignored();
@@ -158,7 +158,8 @@ export async function acceptPersonal(body: Record<string, unknown>, e: Record<st
   const thread = e.thread_ts ?? e.ts;
   const key = dm ? "dm:" + messageId(c, channel, e.ts) : [c.teamId, channel, e.ts].join(":");
   const flow = dm ? "dm:" + channel : "chief:" + messageId(c, channel, thread);
-  const message = { ...base, channel, stamp: e.ts, thread, bot, ...(e.channel_type === "group" ? { channelType: "group" } : {}) };
+  const message = { ...base, channel, stamp: e.ts, thread, bot,
+    external: body.is_ext_shared_channel === true, ...(e.channel_type === "group" ? { channelType: "group" } : {}) };
   if (!dm && thread !== e.ts && isCancelCommand(String(e.text), new Set([bot]), new Set(), c.cancelKeywords)) {
     // Only a permitted Bug sender can cancel both routes. Chief revocation never requires Bug access.
     if ((c.bugRoute?.allowAllSenders ?? c.allowAllSenders) ||
@@ -297,9 +298,7 @@ export async function deliverReviewOrChief(event: Tagged, c: RelayConfig, fetchI
     const { channelId, messageTs, threadTs, text } = event;
     if (!item || (item.entryType === "eyes" && (!item.blocked || item.attachmentBlocked))) {
       const trusted = release || (!event.external && (bot
-        ? isBotMessageAdmitted(event, c) && ((!!event.sourceBotId && c.allowedBotIds.has(event.sourceBotId)) ||
-          (!!event.sourceAppId && c.allowedAppIds.has(event.sourceAppId)) ||
-          (!!event.senderUserId && c.allowUserProxyBots && c.userProxyAllowedSenderIds.has(event.senderUserId)))
+        ? isBotMessageAdmitted(event, c)
         : await internal(c, event.senderUserId, fetchImpl)));
       let review = release || hasGitHubPrUrl(text) || event.hasPrUrl === true;
       if (!review && threadTs !== messageTs && trusted) {
@@ -310,6 +309,7 @@ export async function deliverReviewOrChief(event: Tagged, c: RelayConfig, fetchI
       // A blocked unfurl must not cancel a trusted PR or re-review with an independently safe body.
       const next = newItem(id, { entryType: release ? "release" : review ? "pr_review" : "mention",
         requesterId: event.senderUserId ?? (bot && (event.sourceBotId ?? event.sourceAppId) || "unknown"),
+        threadReply: trusted && !bot && !review && event.external === false ? "eligible" : undefined,
         channelId, messageTs, threadTs, text, manualOnly: !trusted, ...(trusted && review && context.blocked ? {} : context) }, c);
       if (item) {
         // Acknowledging an eyes card cannot cancel a separately authorized Router task.
@@ -338,21 +338,15 @@ export async function deliverReviewOrChief(event: Tagged, c: RelayConfig, fetchI
   });
 }
 
-export interface ActionJob {
-  kind: "action";
-  action: OwnerAction;
-  id: string;
-  revision: number;
-  channel: string;
-  stamp: string;
-  note?: string;
-}
+type ActionJob = Pick<LedgerItem, "id" | "revision"> & { kind: "action"; channel: string; stamp: string } &
+  ({ action: OwnerAction; note?: string } | { action: "send"; draftHash: string });
 
 export function validAction(data: Record<string, unknown>): data is Record<string, unknown> & ActionJob {
-  return data.kind === "action" && typeof data.id === "string" && idPattern.test(data.id) &&
-    Number.isSafeInteger(data.revision) && Number(data.revision) > 0 &&
-    direct(data.channel) && ts(data.stamp) && typeof data.action === "string" &&
-    ["done", "dismiss", "revise", "handoff"].includes(data.action) &&
+  if (data.kind !== "action" || typeof data.id !== "string" || !idPattern.test(data.id) ||
+      !Number.isSafeInteger(data.revision) || Number(data.revision) < 1 ||
+      !direct(data.channel) || !ts(data.stamp) || typeof data.action !== "string") return false;
+  if (data.action === "send") return typeof data.draftHash === "string" && idPattern.test(data.draftHash) && data.note === undefined;
+  return data.draftHash === undefined && ["done", "dismiss", "revise", "handoff"].includes(data.action) &&
     (data.action === "revise" ? typeof data.note === "string" && !!data.note.trim() && data.note.length <= 2000
       : data.note === undefined);
 }
@@ -362,6 +356,10 @@ async function handleAction(c: RelayConfig, ledger: ChiefLedger, data: ActionJob
   return ledger.locked(data.id, async () => {
     const item = await ledger.get(data.id);
     if (!item || c.blockedSenderIds.has(item.requesterId) || item.dmChannelId !== data.channel || item.dmMessageTs !== data.stamp) return ignored();
+    if (data.action === "send") {
+      if (item.revision !== data.revision || finished(item)) return ignored();
+      return sendThreadReply(c, ledger, item, data.draftHash, fetchImpl);
+    }
     if (item.operationId !== operationId) {
       if (item.revision !== data.revision || finished(item)) return ignored();
       if (item.creating) {
@@ -437,7 +435,8 @@ async function runPersonal(data: Record<string, unknown>, c: RelayConfig, fetchI
     }
     trigger = { channel, stamp, input: text.trim() && text.length <= 8000 ? "text" : undefined };
     source = { entryType: kind === "dm" ? "dm" : "mention", requesterId: c.ownerSlackUserId, channelId: channel, messageTs: stamp,
-      threadTs: thread, text, manualOnly: false, ...context, blocked };
+      threadTs: thread, text, manualOnly: false, ...context, blocked,
+      threadReply: kind === "owner_mention" && data.external === false ? "eligible" : undefined };
   } else if (kind === "redacted" && !channel.startsWith("D") && ts(thread) &&
       (channel.startsWith("C") || data.channelType === "group") && data.channelType !== "mpim" && data.channelType !== "im") {
     source = { entryType: "mention", channelId: channel, messageTs: stamp, threadTs: thread,
