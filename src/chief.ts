@@ -223,6 +223,7 @@ export async function startChief(c: RelayConfig, ledger: ChiefLedger, item: Ledg
   // Only the signed message for this operation can identify a current instruction. Never inherit it on handoff.
   const ownerInput = requesterId === c.ownerSlackUserId && !manualOnly ? trigger?.input : undefined;
   item.ownerMessage = ownerInput && trigger ? { channel: trigger.channel, stamp: trigger.stamp } : undefined;
+  if (ownerInput === "text" && entryType === "mention" && item.threadReply === "eligible") item.autoReplyRevision = revision;
   const identity = { id, revision, entryType, requesterId, ownerInput, manualOnly };
   const payload = item.multicaIssueId
     ? { ...identity, note: round.note ?? "", files: round.files, attachments: round.attachments }

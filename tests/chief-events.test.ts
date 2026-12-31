@@ -202,6 +202,9 @@ describe("signed personal ingress", () => {
       summary: "非审查" }, env.CHIEF_REVIEW_CALLBACK_TOKEN);
     expect(f.issues.map(i => i.assignee_id)).toEqual(["review-agent", "chief"]);
     expect(f.posts).toMatchObject([{ channel: "D1" }]);
+    const { id, revision } = f.items()[0];
+    expect((await f.report({ id, revision, issueId: "issue-1", tier: "semi", summary: "核实", draftReply: "已核实" })).status).toBe(200);
+    expect(f.posts.every(post => post.channel === "D1")).toBe(true);
   });
   it.each([[dm, auth, "dm"], [eyes, {}, "eyes"], [mention, {}, "mention"],
     [{ ...mention, channel: "G2", channel_type: "group", text: "<!subteam^S1> 问题" }, {}, "mention"]])
@@ -373,6 +376,8 @@ describe("Owner commands", () => {
       expect(await (await f.current(id, 1, "issue-0")).json()).toEqual({ current });
     }
     expect(f.issues).toHaveLength(1);
+    expect((await f.report({ id, revision: 1, issueId: "issue-0", summary: "完成", tier: "semi", draftReply: "请核对" })).status).toBe(200);
+    expect(f.posts.every(post => post.channel === "D1")).toBe(true);
     if (senders === "U2") expect([...f.kv.keys()].some(k => k.startsWith("relay:"))).toBe(false);
   });
   it.each([mention, dm])("never promotes a delayed DM reply to an archived $user card into a new command", async event => {

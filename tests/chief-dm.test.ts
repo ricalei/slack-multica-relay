@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { auth, dm, env, fixture, mention, pr } from "./chief-fixture.js";
 import { deliverReviewOrChief } from "../src/chief.js";
 import { loadRelayConfig } from "../src/config.js";
-import { applyAction, applyResult, newItem } from "../src/chief-ledger.js";
+import { ChiefLedger, applyAction, applyResult, newItem } from "../src/chief-ledger.js";
 import { card, formatDetailMrkdwn, setThreadStatus, splitDetail, syncCard } from "../src/chief-dm.js";
 import { digest } from "../src/thread-router.js";
 vi.mock("@upstash/qstash", () => ({ Receiver: class { verify = async () => true; } }));
@@ -593,7 +593,7 @@ describe("Chief thread reply previews", () => {
   const source = { ...mention, user: "U1", text: "<@UBUG> 请核实", channel_type: "channel" };
 
   it.each(["", "   ", "@channel", "@here", "@everyone", "<!channel>", "<!here>", "<!everyone>",
-    "<!subteam^S1|team>", "<@U2>", "&lt;!here&gt;", "xoxb-" + "Q".repeat(32), "a".repeat(2901)])(
+    "<!subteam^S1|team>", "<@U2>", "&lt;!here&gt;", "&lt;@U1&gt;", "<#C1>", "&lt;#C1&gt;", "（@HERE）", "【@everyone】", "x\u202ey", "x\u2066y", "x\u061cy", "x\u200ey", "x\u200fy", "xoxb-" + "Q".repeat(32), "a".repeat(2901)])(
     "does not offer unsafe, empty or oversized draft %#", async draft => {
       const f = fixture();
       await f.admit(source); await f.consume();
@@ -603,7 +603,7 @@ describe("Chief thread reply previews", () => {
     });
 
   it.each([{ is_shared: true, is_ext_shared: false }, { is_shared: undefined }, { is_mpim: true }, { is_im: true }, { is_ext_shared: true }, { is_ext_shared: undefined },
-    { is_pending_ext_shared: true }, { context_team_id: "T2" }, { id: "C2" }, { is_channel: false }])(
+    { is_pending_ext_shared: true }, { context_team_id: "T2" }, { context_team_id: undefined }, { is_archived: true }, { id: "C2" }, { is_channel: false }])(
     "fails closed on unsafe or missing room metadata %#", async room => {
       const f = fixture();
       f.state.room = room;
@@ -611,6 +611,7 @@ describe("Chief thread reply previews", () => {
       expect((await f.report({ id: f.items()[0].id, issueId: "issue-0", revision: 1, tier: "semi",
         summary: "请核实", draftReply })).status).toBe(200);
       expect(f.slack.some(x => x.method === "conversations.info")).toBe(true);
+      expect(f.posts.every(x => x.channel === "D1")).toBe(true);
       expect(JSON.stringify(f.slack)).not.toContain("chief_item_send");
     });
 
@@ -625,5 +626,207 @@ describe("Chief thread reply previews", () => {
         summary: "请核实", draftReply })).status).toBe(200);
       expect(JSON.stringify(f.slack)).not.toContain("chief_item_send");
     }
+  });
+});
+
+describe("Automatic replies to explicit Owner mentions", () => {
+  async function setup(event: object = { ...mention, user: "U1", text: "<@UBUG> 升级", thread_ts: "99.001" }) {
+    const f = fixture();
+    await f.admit(event); await f.consume();
+    const item = f.items()[0];
+    const result = { id: item.id, issueId: item.multicaIssueId, revision: item.revision, tier: "semi",
+      summary: "已完成", draftReply: "MoeGolibrary/moego-ai-plugin@6a92d80 与 @moego/tools v2.11.0 已升级",
+      channelId: "CBAD", thread_ts: "1.001" };
+    const attempts = () => f.slack.filter(x => x.method === "chat.postMessage" && x.channel !== "D1");
+    const cardText = () => JSON.stringify(f.slack.filter(x => x.method === "chat.update").at(-1));
+    return { ...f, item, result, attempts, cardText };
+  }
+
+  it.each(["cancelled", "done"])("rejects an already %s issue before recording the result", async status => {
+    const f = await setup();
+    f.issues[0].status = status;
+    for (const tier of ["semi", "fyi"]) expect((await f.report({ ...f.result, tier })).status).toBe(409);
+    expect(f.items()[0].resultHash).toBeUndefined();
+    expect(f.attempts()).toEqual([]);
+    expect(f.updates).toEqual([]);
+    expect(f.issues[0].status).toBe(status);
+  });
+
+  it("rechecks remote cancellation after the DM and before posting, including retries", async () => {
+    const f = await setup();
+    const index = ChiefLedger.prototype.index;
+    const spy = vi.spyOn(ChiefLedger.prototype, "index").mockImplementationOnce(async function(this: ChiefLedger, item) {
+      await index.call(this, item);
+      f.issues[0].status = "cancelled";
+    });
+    try {
+      for (let i = 0; i < 2; i++) await f.report({ ...f.result, tier: "fyi" });
+      expect(f.attempts()).toEqual([]);
+      expect(f.updates).toEqual([]);
+      expect(f.issues[0].status).toBe("cancelled");
+    } finally { spy.mockRestore(); }
+  });
+
+  it("does not overwrite cancellation between receipt and fyi close", async () => {
+    const f = await setup();
+    const save = ChiefLedger.prototype.save;
+    const spy = vi.spyOn(ChiefLedger.prototype, "save").mockImplementation(async function(this: ChiefLedger, item, progress) {
+      await save.call(this, item, progress);
+      if (item.status === "done") f.issues[0].status = "cancelled";
+    });
+    try {
+      for (let i = 0; i < 2; i++) await f.report({ ...f.result, tier: "fyi" });
+      expect(f.attempts()).toHaveLength(1);
+      expect(f.updates).toEqual([]);
+      expect(f.issues[0].status).toBe("cancelled");
+    } finally { spy.mockRestore(); }
+  });
+
+  it.each(["timeout", "receipt"])("does not archive uncertain fyi delivery after %s failure", async mode => {
+    const f = await setup();
+    f.state.loseReply = mode === "timeout";
+    f.state.failReceipt = mode === "receipt";
+    for (let i = 0; i < 2; i++) {
+      expect(await (await f.report({ ...f.result, tier: "fyi" })).json()).toMatchObject({ accepted: true, status: "awaiting_owner" });
+      expect(f.items()[0].threadReply).toBe("sending");
+      expect(f.updates).toEqual([]);
+    }
+    expect(f.attempts()).toHaveLength(1);
+  });
+
+  it("serializes cancellation between latest read and the durable sending claim", async () => {
+    const f = await setup();
+    const latest = ChiefLedger.prototype.isLatestOwnerMessage;
+    const cancel = { ...f.item, id: "cancel" };
+    const spy = vi.spyOn(ChiefLedger.prototype, "isLatestOwnerMessage").mockImplementationOnce(async function(this: ChiefLedger, item) {
+      const current = await latest.call(this, item);
+      await f.ledger.claimOwnerMessage(cancel, "102.001").catch(() => false);
+      return current;
+    });
+    const save = ChiefLedger.prototype.save;
+    let racingClaim = "";
+    const write = vi.spyOn(ChiefLedger.prototype, "save").mockImplementation(async function(this: ChiefLedger, item, progress) {
+      if (item.threadReply === "sending") racingClaim = await f.ledger.claimOwnerMessage(cancel, "103.001")
+        .then(() => "registered", (error: Error) => error.message);
+      return save.call(this, item, progress);
+    });
+    try {
+      await f.report(f.result);
+      expect(spy).toHaveBeenCalled();
+      expect(racingClaim).toBe("thread_lock_busy");
+      expect(f.attempts()).toHaveLength(1);
+      expect(await f.ledger.claimOwnerMessage(cancel, "104.001")).toBe(true);
+    } finally { spy.mockRestore(); write.mockRestore(); }
+  });
+
+  it("posts once after the Owner mentions Rbot again in the original thread following rejection", async () => {
+    const f = await setup();
+    f.state.replyResponse = Response.json({ ok: false, error: "not_in_channel" });
+    const original = { ...f.result, tier: "fyi" };
+    expect((await f.report(original)).status).toBe(200);
+    expect(f.cardText()).toContain("在原帖重新 @Rbot");
+    expect(f.cardText()).toContain("直接复制下方草稿发送");
+    expect(f.cardText()).not.toContain("补充说明，重新预览");
+    f.state.replyResponse = undefined;
+    await f.admit({ ...mention, user: "U1", ts: "102.001", thread_ts: f.item.threadTs, text: "<@UBUG> 已拉群，请重发结论" });
+    await f.consume();
+    const next = f.items().find(item => item.messageTs === "102.001")!;
+    expect(next.id).not.toBe(f.item.id);
+    const retry = { ...original, id: next.id, issueId: next.multicaIssueId, revision: next.revision };
+    for (const report of [original, retry, retry]) expect((await f.report(report)).status).toBe(200);
+    expect(f.attempts()).toHaveLength(2);
+    expect(f.posts.filter(post => post.channel !== "D1")).toMatchObject([
+      { channel: f.item.channelId, thread_ts: f.item.threadTs, text: original.draftReply },
+    ]);
+    expect(f.items().find(item => item.id === next.id)?.threadReply).toMatchObject({ sentRevision: next.revision });
+    expect(f.cardText()).toContain("✅ 已自动发回原帖");
+  });
+
+  it.each(["not_in_channel", "room"])("keeps fyi recoverable after %s even if the room later opens", async mode => {
+    const f = await setup();
+    if (mode === "room") f.state.room = { is_shared: true };
+    else f.state.replyResponse = Response.json({ ok: false, error: mode });
+    const report = { ...f.result, tier: "fyi" };
+    for (let i = 0; i < 2; i++) {
+      expect(await (await f.report(report)).json()).toMatchObject({ accepted: true, status: "awaiting_owner" });
+      expect(f.cardText()).toContain(mode === "room" ? "频道校验" : "Rbot 不在目标频道");
+      expect(f.items()[0].threadReply).toMatchObject({ failedRevision: 1 });
+      expect(f.updates).toEqual([]);
+      expect(await f.ledger.listOpen()).toMatchObject([{ id: f.item.id }]);
+      f.state.room = {};
+      f.state.replyResponse = undefined;
+    }
+    expect(f.attempts()).toHaveLength(mode === "room" ? 0 : 1);
+    await f.admit({ ...dm, thread_ts: f.item.dmMessageTs, ts: "601.001", text: "已拉群，请重新生成草稿" }, auth);
+    await f.consume();
+    expect(f.items()[0]).toMatchObject({ revision: 2, status: "running" });
+    expect(f.comments).toHaveLength(1);
+  });
+
+  it.each(["semi", "fyi"])("delivers %s once, with a DM receipt and no confirmation button", async tier => {
+    const f = await setup();
+    for (let i = 0; i < 2; ++i) {
+      expect(await (await f.report({ ...f.result, tier })).json()).toMatchObject({ accepted: true });
+      expect(f.cardText()).toContain("✅ 已自动发回原帖");
+    }
+    expect(f.attempts()).toMatchObject([{ channel: "C1", thread_ts: "99.001", text: f.result.draftReply,
+      parse: "none", link_names: false, mrkdwn: false, unfurl_links: false, unfurl_media: false }]);
+    if (tier === "fyi") {
+      expect(f.updates).toMatchObject([{ status: "done" }]);
+      expect(await f.ledger.listOpen()).toEqual([]);
+      expect(f.items()[0].status).toBe("done");
+    }
+    const receipt = f.items()[0].threadReply;
+    expect(receipt).toMatchObject({ sentRevision: 1, sentDraftHash: digest(f.result.draftReply) });
+    expect(f.cardText()).toContain("https://slack.com/archives/C1/p");
+    expect(JSON.stringify(f.slack)).not.toContain("chief_item_send");
+  });
+
+  it.each([mention, { ...mention, text: "<!subteam^S1> 核实" }, { ...mention, user: "U1" }])(
+    "keeps research mention %# private", async event => {
+      const f = await setup(event);
+      expect((await f.report(f.result)).status).toBe(200);
+      expect(f.attempts()).toEqual([]);
+    });
+
+  it.each([{ manualOnly: true }, { requesterId: "U2" }, { entryType: "eyes" as const }, { entryType: "dm" as const },
+    { ownerMessage: undefined }, { threadReply: undefined }])("denies invalid origin %#", async patch => {
+    const f = await setup();
+    await f.ledger.save({ ...f.item, ...patch });
+    expect((await f.report(f.result)).status).toBe(200);
+    expect(f.attempts()).toEqual([]);
+  });
+
+  it.each([{ tier: "manual" }, { draftReply: "https://sentry.io/path?%61uth=private-auth" },
+    { draftReply: "https://sentry.io/path?X-Amz-Signature=private-sig" }])("keeps sensitive result %# private", async patch => {
+    const f = await setup();
+    expect((await f.report({ ...f.result, ...patch })).status).toBe(200);
+    expect(f.attempts()).toEqual([]);
+    expect(JSON.stringify([f.slack, [...f.kv]])).not.toMatch(/private-(sig|auth)/u);
+  });
+
+  it("does not publish private follow-up rounds on an original channel mention", async () => {
+    const f = await setup();
+    await f.report({ ...f.result, draftReply: undefined });
+    await f.admit({ ...dm, thread_ts: f.item.dmMessageTs, ts: "601.001", text: "补充" }, auth);
+    await f.consume();
+    expect((await f.report({ ...f.result, revision: 2 })).status).toBe(200);
+    expect(f.attempts()).toHaveLength(0);
+  });
+
+  it.each(["refused", "timeout", "5xx", "lost receipt"])("accepts DM despite %s and never retries the post", async mode => {
+    const f = await setup();
+    if (mode === "refused") f.state.replyResponse = Response.json({ ok: false, error: "not_in_channel", raw: "do-not-copy" });
+    if (mode === "timeout") f.state.loseReply = true;
+    if (mode === "5xx") f.state.replyResponse = new Response(null, { status: 503 });
+    f.state.failReceipt = mode === "lost receipt";
+    for (let i = 0; i < 2; ++i) {
+      expect(await (await f.report(f.result)).json()).toMatchObject({ accepted: true });
+      expect(f.cardText()).toContain(mode === "refused" ? "自动回原帖失败：Rbot 不在目标频道" : "发送结果未知");
+    }
+    expect(f.items()[0].threadReply).toEqual(mode === "refused" ? { failedRevision: 1, error: "not_in_channel" } : "sending");
+    expect(JSON.stringify(f.items())).not.toContain("do-not-copy");
+    expect(f.attempts()).toHaveLength(1);
+    expect(f.posts[0].channel).toBe("D1");
   });
 });

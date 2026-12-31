@@ -1,7 +1,7 @@
 import type { RelayConfig } from "./config.js";
 import { type ChiefLedger, type ChiefResult, type LedgerItem, cardSummary, finished, safePrUrls, tsPattern, unsafeOwnerText } from "./chief-ledger.js";
 import { assertSafe, hasSecret } from "./secret-scan.js";
-import { compareTimestamp } from "./cancellation.js";
+import { previewKey, replyHash, reserveReply } from "./chief-thread-reply.js";
 import { digest } from "./thread-router.js";
 
 interface SlackResponse {
@@ -21,7 +21,7 @@ const replyErrors = new Map([
   ["not_in_channel", "Rbot 不在目标频道"], ["channel_not_found", "找不到目标频道"],
   ["is_archived", "目标频道已归档"], ["missing_scope", "Rbot 缺少发送权限"],
   ["restricted_action", "频道限制发帖"], ["msg_too_long", "消息过长"],
-  ["http_rejected", "Slack 拒绝了发送请求"],
+  ["http_rejected", "Slack 拒绝了发送请求"], ["room_blocked", "频道校验未通过，请核实频道状态与访问权限"],
 ]);
 
 class ReplyRejected extends Error {
@@ -114,58 +114,34 @@ function cardLinks(item: LedgerItem, c?: RelayConfig) {
   return { type: "context", elements: [mrkdwn(links.join(" · ") || "查看原消息")] };
 }
 
-// Only authenticated channel messages opt in at ingress. Older ledger rows have no provenance.
-function replyHash(item: LedgerItem, c: RelayConfig): string | undefined {
-  const { channelId, threadTs, messageTs, draftReply, threadReply } = item;
-  if (!threadReply || threadReply === "sending" || item.blocked || item.manualOnly ||
-      item.executor !== "chief" || item.entryType !== "mention" || !item.resultHash ||
-      !["awaiting_approval", "awaiting_owner"].includes(item.status) ||
-      !/^[CG][A-Z0-9]+$/u.test(channelId) || c.blockedChannelIds.has(channelId) ||
-      (!c.allowAllChannels && !c.allowedChannelIds.has(channelId)) || c.blockedSenderIds.has(item.requesterId) ||
-      !tsPattern.test(threadTs) || !tsPattern.test(messageTs) || compareTimestamp(threadTs, messageTs) > 0 ||
-      item.id !== digest([c.teamId, channelId, messageTs].join(":")) ||
-      !draftReply?.trim() || draftReply.length > 2900 || unsafeOwnerText(draftReply, c) ||
-      /@|<!|<#|&lt;!|[\u202a-\u202e\u2066-\u2069]/iu.test(draftReply)) return;
-  const hash = digest(draftReply);
-  if (threadReply === "eligible") return hash;
-  if ("failedRevision" in threadReply) return threadReply.failedRevision < item.revision ? hash : undefined;
-  if (threadReply.sentRevision < item.revision && threadReply.sentDraftHash !== hash) return hash;
-}
-
-// Bind the confirmed preview to both the original thread and its specific Owner card.
-function previewKey(item: LedgerItem, hash: string) {
-  return digest(JSON.stringify([item.id, item.revision, hash, item.channelId, item.threadTs, item.dmChannelId, item.dmMessageTs]));
-}
-
-// Slack Connect membership can change between the preview and the click.
 async function internalRoom(c: RelayConfig, channel: string, fetchImpl: typeof fetch) {
   try {
     const { channel: room } = await slack(c, "conversations.info", { channel }, fetchImpl);
     return typeof room === "object" && room.id === channel && (room.is_channel === true || room.is_group === true) &&
       room.is_im === false && room.is_mpim === false && room.is_shared === false && room.is_ext_shared === false &&
-      !room.is_pending_ext_shared && !room.is_archived && (!room.context_team_id || room.context_team_id === c.teamId);
+      !room.is_pending_ext_shared && !room.is_archived && room.context_team_id === c.teamId;
   } catch {
     return false;
   }
 }
 
 export async function sendThreadReply(c: RelayConfig, ledger: ChiefLedger, item: LedgerItem,
-  draftHash: string, fetchImpl: typeof fetch) {
+  draftHash: string, fetchImpl: typeof fetch, automatic = false) {
   const ignored = () => Response.json({ action: "ignored" });
   if (!item.draftReply || digest(item.draftReply) !== draftHash || item.blocked) return ignored();
-  const pending = item.threadReply === "sending";
-  const receipt = item.threadReply;
+  const receipt = item.threadReply, pending = receipt === "sending";
   const settled = typeof receipt === "object" &&
     ("failedRevision" in receipt ? receipt.failedRevision : receipt.sentRevision) === item.revision;
   if (!pending && !settled && (replyHash(item, c) !== draftHash ||
-      item.replyPreview !== previewKey(item, draftHash))) return ignored();
-  if (await openOwnerDm(c, fetchImpl) !== item.dmChannelId) return ignored();
+      (!automatic && item.replyPreview !== previewKey(item, draftHash)))) return ignored();
+  if (!automatic && await openOwnerDm(c, fetchImpl) !== item.dmChannelId) return ignored();
   if (pending || settled) {
     // A retry after a failed chat.update repairs the DM only.
     await updateProgressCard(c, item, fetchImpl);
     return ignored();
   }
   if (!await internalRoom(c, item.channelId, fetchImpl)) {
+    if (automatic) item.threadReply = { failedRevision: item.revision, error: "room_blocked" };
     item.replyPreview = undefined;
     await ledger.save(item);
     await updateProgressCard(c, item, fetchImpl);
@@ -175,10 +151,7 @@ export async function sendThreadReply(c: RelayConfig, ledger: ChiefLedger, item:
     mrkdwn: false, parse: "none", link_names: false, unfurl_links: false, unfurl_media: false,
     blocks: [{ type: "section", text: plain(item.draftReply) }] };
   assertSafe(JSON.stringify(body), c);
-  // The caller holds the item lock. Persist uncertainty before the only external POST.
-  item.replyPreview = undefined;
-  item.threadReply = "sending";
-  await ledger.save(item);
+  if (!await reserveReply(c, ledger, item, automatic, fetchImpl)) return ignored();
   const result = await slack(c, "chat.postMessage", body, fetchImpl)
     .catch(error => error instanceof ReplyRejected ? error : undefined);
   if (result instanceof ReplyRejected) {
@@ -192,8 +165,11 @@ export async function sendThreadReply(c: RelayConfig, ledger: ChiefLedger, item:
     return Response.json({ action: "unknown" });
   }
   const permalink = `https://slack.com/archives/${item.channelId}/p${result.ts.replace(".", "")}?thread_ts=${item.threadTs}&cid=${item.channelId}`;
-  item.threadReply = { sentRevision: item.revision, sentDraftHash: draftHash, ts: result.ts, permalink };
-  await ledger.save(item);
+  const sent = { ...item, threadReply: { sentRevision: item.revision, sentDraftHash: draftHash, ts: result.ts, permalink } };
+  if (automatic && item.tier === "fyi") sent.status = "done";
+  await ledger.save(sent);
+  Object.assign(item, sent);
+  if (finished(item)) await ledger.index(item);
   await updateProgressCard(c, item, fetchImpl);
   return Response.json({ action: "sent" });
 }
@@ -204,9 +180,13 @@ function replyNotice(item: LedgerItem) {
   if (typeof receipt !== "object") return "";
   if ("failedRevision" in receipt) {
     if (receipt.failedRevision !== item.revision) return "";
-    return `未发回原帖：${replyErrors.get(receipt.error) ?? "发送被拒绝"}。处理后请补充说明，重新预览确认。`;
+    const reason = replyErrors.get(receipt.error) ?? "发送被拒绝";
+    if (receipt.failedRevision === item.autoReplyRevision)
+      return `自动回原帖失败：${reason}。请处理频道权限或状态后，在原帖重新 @Rbot，或直接复制下方草稿发送。`;
+    return `未发回原帖：${reason}。处理后请补充说明，重新预览确认。`;
   }
-  return slackPermalink.test(receipt.permalink) ? `<${receipt.permalink}|已发回原帖>（第 ${receipt.sentRevision} 轮）` : "";
+  const label = receipt.sentRevision === item.autoReplyRevision ? "✅ 已自动发回原帖" : "已发回原帖";
+  return slackPermalink.test(receipt.permalink) ? `<${receipt.permalink}|${label}>（第 ${receipt.sentRevision} 轮）` : "";
 }
 
 export function card(item: LedgerItem, c?: RelayConfig, verifiedRoom = false) {
@@ -369,8 +349,8 @@ function detailLink(target: string, label: string | undefined, c: RelayConfig) {
   return link.length <= 2800 ? link : undefined;
 }
 
-export function detailText(result: Pick<ChiefResult, "details" | "draftReply">): string {
-  return [result.details, result.draftReply && "回复草稿（未发送）\n" + result.draftReply].filter(Boolean).join("\n\n");
+export function detailText(result: Pick<ChiefResult, "details" | "draftReply">, automatic = false): string {
+  return [result.details, result.draftReply && (automatic ? "回复草稿（发送状态见卡片）\n" : "回复草稿（未发送）\n") + result.draftReply].filter(Boolean).join("\n\n");
 }
 
 export function formatDetailMrkdwn(text: string, c: RelayConfig): string | undefined {
@@ -459,7 +439,7 @@ export async function syncCard(c: RelayConfig, ledger: ChiefLedger, item: Ledger
   const channel = await openOwnerDm(c, fetchImpl);
   if (item.dmChannelId && channel !== item.dmChannelId) throw new Error("invalid_owner_dm");
   item.dmChannelId = channel;
-  const hash = replyHash(item, c);
+  const hash = item.autoReplyRevision === item.revision ? undefined : replyHash(item, c);
   const verifiedRoom = !!hash && await internalRoom(c, item.channelId, fetchImpl);
   const body = { channel, ...card(item, c, verifiedRoom), unfurl_links: false, unfurl_media: false };
   if (!item.dmMessageTs) {
@@ -477,7 +457,7 @@ export async function syncCard(c: RelayConfig, ledger: ChiefLedger, item: Ledger
     item.replyPreview = preview;
     await ledger.save(item);
   }
-  const text = detailText(item);
+  const text = detailText(item, item.autoReplyRevision === item.revision);
   const key = "detail_" + digest([item.id, item.revision, text].join(":"));
   if (canShowResult(item) && text && item.resultHash) {
     if (item.postedDetail === key) return;

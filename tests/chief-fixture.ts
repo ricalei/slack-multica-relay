@@ -42,7 +42,7 @@ export function fixture(overrides: NodeJS.ProcessEnv = {}) {
   const kv = new Map<string, string>();
   const state = { bot: "UBUG", dmUser: "U1", member: true, loseIssue: false, issueError: 0,
     runStatus: "queued", firstStatus: "", hideRuns: false, loseComment: false, commentError: 0, updateError: 0, loseCard: false, reactionFailure: "",
-    replyResponse: undefined as Response | undefined, failReceipt: false,
+    replyResponse: undefined as Response | undefined, failReceipt: false, loseReply: false,
     reactionsGetError: "", room: {} as Record<string, unknown>, failCardUpdate: false,
     original: { ...mention, text: "私聊消息", thread_ts: "90.001" } as Record<string, unknown> };
   const fetcher: typeof fetch = async (input, init) => {
@@ -87,6 +87,7 @@ export function fixture(overrides: NodeJS.ProcessEnv = {}) {
         if (state.replyResponse && body.channel !== "D1") return state.replyResponse.clone();
         const post = { ...body, ts: String(500 + posts.length) + ".001", user: "UBUG" };
         posts.push(post);
+        if (state.loseReply && body.channel !== "D1") throw new Error("timeout");
         if (state.loseCard) { state.loseCard = false; throw new Error("timeout"); }
         return Response.json({ ok: true, ts: post.ts, channel: post.channel });
       }

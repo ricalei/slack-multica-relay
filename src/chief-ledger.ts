@@ -40,10 +40,9 @@ export interface LedgerItem extends Source, Pick<ChiefResult, "summary" | "draft
   reportUrl?: string;
   tier: Tier;
   status: Status;
-  progressStage?: string;
-  progressAt?: string;
+  progressStage?: string; progressAt?: string;
   dmChannelId?: string; dmMessageTs?: string;
-  replyPreview?: string;
+  autoReplyRevision?: number; replyPreview?: string;
   multicaIssueId?: string;
   notes: string[];
   createdAt: string;
@@ -263,7 +262,8 @@ export function applyResult(item: LedgerItem, result: ChiefResult, c?: RelayConf
     if (item.status !== "done") item.tier = "manual";
   } else {
     item.tier = result.tier === "fyi" || result.tier === "semi" ? result.tier : "manual";
-    item.status = item.tier === "fyi" ? "done" : item.tier === "semi" ? "awaiting_approval" : "awaiting_owner";
+    item.status = item.tier === "semi" ? "awaiting_approval" :
+      item.tier === "fyi" && !(item.autoReplyRevision === item.revision && item.draftReply?.trim()) ? "done" : "awaiting_owner";
   }
 }
 
@@ -304,14 +304,14 @@ function chiefContent(marker: string, payload: object, c: RelayConfig) {
 export async function getChiefIssue(c: RelayConfig, issueId: string, fetchImpl: typeof fetch) {
   const issue = await getIssue(c.chief!, issueId, fetchImpl);
   if (issue.workspace_id !== c.chief!.multicaWorkspaceId) throw new Error("invalid_issue_scope");
-  return issue;
+  return { ...issue, terminal: !issue.status || ["done", "cancelled", "canceled"].includes(issue.status) };
 }
 
 export async function closeChiefIssue(c: RelayConfig, item: LedgerItem, fetchImpl: typeof fetch) {
   if (!finished(item) || item.executor !== "chief" || !item.multicaIssueId) return;
   try {
     const issue = await getChiefIssue(c, item.multicaIssueId, fetchImpl);
-    if (issue.status !== "done") await updateIssueStatus(c.chief!, issue.id, "done", fetchImpl);
+    if (!issue.terminal) await updateIssueStatus(c.chief!, issue.id, "done", fetchImpl);
   } catch {
     console.warn("chief_close_failed");
   }
@@ -436,7 +436,7 @@ export class ChiefLedger {
     await this.store.set(this.prefix + item.id, JSON.stringify(item), STATE_TTL_SECONDS);
   }
 
-  private latestKey(source: Pick<Source, "channelId" | "threadTs">) {
+  latestKey(source: Pick<Source, "channelId" | "threadTs">) {
     return this.prefix + "latest:" + digest(source.channelId + ":" + source.threadTs);
   }
 
@@ -460,12 +460,12 @@ export class ChiefLedger {
     if (!item?.ownerMessage || item.requesterId !== c.ownerSlackUserId || c.blockedSenderIds.has(item.requesterId) ||
         item.manualOnly || item.blocked || item.executor !== "chief" || item.status !== "running" ||
         String(item.revision) !== revision || item.multicaIssueId !== issueId) return false;
-    const { channel, stamp } = item.ownerMessage;
-    for (const room of [channel, item.channelId]) {
-      if (c.blockedChannelIds.has(room) || (!room.startsWith("D") && !c.allowAllChannels && !c.allowedChannelIds.has(room)))
-        return false;
-    }
-    return await this.store.get(this.latestKey(item)) === stamp + ":" + id;
+    if ([item.ownerMessage.channel, item.channelId].some(room => c.blockedChannelIds.has(room) ||
+        (!room.startsWith("D") && !c.allowAllChannels && !c.allowedChannelIds.has(room)))) return false;
+    return this.isLatestOwnerMessage(item);
+  }
+  async isLatestOwnerMessage(item: LedgerItem) {
+    return !!item.ownerMessage && await this.store.get(this.latestKey(item)) === item.ownerMessage.stamp + ":" + item.id;
   }
 
   reviewKey(source: { teamId: string; channelId: string; threadTs: string }): string {

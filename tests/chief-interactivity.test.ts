@@ -228,7 +228,7 @@ describe("Owner-confirmed original thread delivery", () => {
   async function preview(channel = "C1") {
     const f = fixture();
     await f.admit({ ...mention, channel, channel_type: channel === "G1" ? "group" : "channel",
-      user: "U1", text: "<@UBUG> 请处理", thread_ts: "99.001" });
+      user: "U2", text: "<@U1> 请处理", thread_ts: "99.001" });
     await f.consume();
     const item = f.items()[0];
     const report = { id: item.id, revision: 1, issueId: "issue-0", summary: "请确认", tier: "semi", draftReply,
