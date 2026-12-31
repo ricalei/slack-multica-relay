@@ -110,10 +110,11 @@ export async function routeInteractivity(
     const channel = modal ? parts[2] : payload.channel?.id;
     const stamp = modal ? parts[3] : payload.message?.ts;
     const revision = Number(version);
-    if (parts.length !== (modal ? 4 : 2) || !idPattern.test(id) || !Number.isSafeInteger(revision) ||
+    if (parts.length !== (modal ? 4 : action === "send" ? 3 : 2) || version !== String(revision) ||
+        !idPattern.test(id) || !Number.isSafeInteger(revision) ||
         !channel || !/^D[A-Z0-9]+$/u.test(channel) || !stamp || !tsPattern.test(stamp)) return ack();
     if (!modal && action === "status") {
-      if (version !== String(revision) || revision < 1) return ack();
+      if (revision < 1) return ack();
       try { await checkStatus(c, id, revision, channel, stamp, payload.response_url, start, fetchImpl); }
       catch { console.warn("chief_status_feedback_failed"); }
       return ack();
@@ -132,6 +133,7 @@ export async function routeInteractivity(
       return Response.json({ response_action: "errors", errors: { instruction: "请填写补充说明并移除疑似凭据。" } });
     }
     const job = { routeId: "chief", kind: "action", action, channel, stamp, id, revision, note,
+      draftHash: action === "send" ? parts[2] : undefined,
       target: chiefTarget(c), teamId: c.teamId, user: payload.user.id };
     if (!validAction(job)) return ack();
     const response = await enqueue(job, "chief:" + digest(JSON.stringify(job)), "chief:" + id, c, start, fetchImpl);

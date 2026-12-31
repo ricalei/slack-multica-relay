@@ -36,7 +36,6 @@ export interface ThreadRouterConfig extends ApiConfig {
   dmDutyProjectId?: string;
   slackReactionToken?: string;
   slackBotUserId?: string;
-  ownerSlackUserId?: string;
 }
 export interface ThreadState {
   version: 2;

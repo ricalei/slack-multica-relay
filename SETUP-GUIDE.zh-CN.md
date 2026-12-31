@@ -97,13 +97,15 @@ EdgeOne Cloud Functions 会把 `Request.body` 暴露为解析值，入口通过 
 
 ## 取消功能配置与验收
 
-可选环境变量 `SLACK_CANCEL_KEYWORDS=cancel,取消`：未配置或空列表使用默认值；例如设置为 `stop,停止` 后只识别这两个词。Review 取消权限复用 `SLACK_TARGET_USER_IDS`，用户组本身不授予权限。Bug 取消仅允许原请求者或 `RELAY_OWNER_SLACK_USER_ID`，消费者在改动取消状态前回读原 Issue 核验。
+可选环境变量 `SLACK_CANCEL_KEYWORDS=cancel,取消`：未配置或空列表使用默认值；例如设置为 `stop,停止` 后只识别这两个词。Review 取消权限复用 `SLACK_TARGET_USER_IDS`，用户组本身不授予权限。只有 `RELAY_OWNER_SLACK_USER_ID` 指定的 Owner 通过现有 Bug 准入策略后才能发起或取消 Bug。入队和消费时均复核，历史请求者也没有例外。
 
 继续使用现有 message 订阅。Review 取消清理使用 Rica 的 SLACK_USER_TOKEN；Bug 取消清理使用 Rbot 的 SLACK_BOT_TOKEN。两端身份须分别一致，其他身份的 reaction 保留。无需 reaction 事件订阅。
 
 在专用测试 thread 中启动任务，再由配置的用户回复 `@目标 取消`。检查运行状态变为 cancelled、原触发消息上所选 token 身份的 reaction 被清除、其他身份的 reaction 保留；已完成任务不应被改写或清理。取消结束后发送一条新的任务 mention，检查继续原卡。非授权用户发送取消指令应被忽略。
 
-消费失败仍使用现有 QStash 重试与 DLQ：`cancellation_pending` 表示建卡/运行/终态仍待确认；`reaction_cleanup_failed` 表示任务可能已取消但清理未完成。补齐权限或修复上游后，重放原消息会从保存的阶段继续。`cancellation_new_run` 或 `cancellation_run_missing` 需要先人工核对 Multica，不应通过删除 KV 状态强行重建任务。
+消费失败仍使用现有 QStash 重试与 DLQ：`cancellation_pending` 表示建卡/运行/终态仍待确认；`reaction_cleanup_failed` 表示任务可能已取消但清理未完成。补齐权限或修复上游后，仍符合准入条件的消息可从保存的阶段继续。`cancellation_new_run` 或 `cancellation_run_missing` 需要先人工核对 Multica，不应通过删除 KV 状态强行重建任务。
+
+切流前只读检查 Bug 线程中处于 `cancelling` 或 `cleaning` 的记录及 QStash 在途消息和 DLQ。非 Owner 的旧取消重试会被静默忽略。Owner 可在有权限的原频道 thread 内重新发送精确指令 `@Rbot 取消`（默认关键词）继续处理。同事私聊、多人私聊或 Owner 无法进入的线程需单独人工核对。
 
 ### Reaction token 配置迁移
 
@@ -159,9 +161,9 @@ HTTP 429 或 JSON `rate_limited`/`ratelimited` 表示该次发送被限流，led
 
 ## Rica Bug Resolver 接入状态
 
-已实现 `message` / `app_mention` 统一入口及 `@Rbot` 独立分路。配置 `.env.example` 的四个 Bug 路由字段与 `SLACK_BOT_TOKEN` 后，显式 @Rbot 优先进入 Bug Resolver；其他 Review mentions 与发布候选仍进入原目标。不要把 Bot User ID 加入 Review targets。当前 Rbot 继续 HTTP Events，不切 Socket Mode。
+已实现 `message` / `app_mention` 统一入口及 `@Rbot` 独立分路。配置 `.env.example` 的四个 Bug 路由字段与 `SLACK_BOT_TOKEN` 后，仅 Owner 可调用 Rbot。Owner 在频道显式 `@Rbot` 时，启用个人幕僚后由 Personal Chief 受理普通请求，关闭时走 Bug Resolver。其他人单独 `@Rbot` 或私聊 Rbot 均静默忽略。在允许的频道同时提及 Owner 或前端组时，非 Owner 的真人消息只按原 Review 策略处理。发布候选保持原路由。不要把 Bot User ID 加入 Review targets。当前 Rbot 继续 HTTP Events，不切 Socket Mode。
 
-Bug 消息使用独立 `taskType=bug_resolver`，旧消费者会拒绝而不会重解释为 Review。新队列消息固定 `routeId` 与目标指纹（服务、工作区、项目、执行者与 scope）；消费时目标变化则丢弃，不能自动改投。旧的无 route 字段队列消息仍按 Review 处理。同消息的 `message` / `app_mention` 使用同一个 team/channel/ts 去重键；Bug 与 Review 的队列串行键及任务 scope 独立。禁用 Bug 路由时，清空全部四个 Bug 字段；待消费的旧 Bug 消息会被忽略，不会落入 Review。
+Bug 消息使用独立 `taskType=bug_resolver`，旧消费者会拒绝而不会重解释为 Review。新队列消息固定 `routeId` 与目标指纹（服务、工作区、项目、执行者与 scope）；消费时目标变化则丢弃，不能自动改投。缺少 `routeId` 的旧消息沿用 Review 准入规则。启用 Bug 路由时，Review 不接收任何 `D` 开头的私聊消息，包括旧队列包。同消息的 `message` / `app_mention` 使用同一个 team/channel/ts 去重键；Bug 与 Review 的队列串行键及任务 scope 独立。禁用 Bug 路由时，清空全部四个 Bug 字段；待消费的旧 Bug 消息会被忽略，不会落入 Review。
 
 当前 FinTech 配置：`SLACK_BUG_BOT_USER_ID=U0AM1GJ8GMQ`、`MULTICA_BUG_WORKSPACE_ID=12ae138f-6c79-4aff-84ac-b0393a4834b2`、`MULTICA_BUG_PROJECT_ID=4e5fa137-7111-4355-82db-25268033f6a3`、`MULTICA_BUG_AGENT_ID=b198894c-31f5-4ecb-ac84-4a4a6f90abb9`。Bot token 从外置配置安全输入，不能写入 Git。旧部署若没有 `SLACK_ALLOWED_CHANNEL_IDS`，迁移时显式设为 `all` 以保留旧行为；不要覆盖或清空既有敏感变量。
 

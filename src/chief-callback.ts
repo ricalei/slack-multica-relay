@@ -2,8 +2,8 @@ import { hasSecret } from "./secret-scan.js";
 import { timingSafeEqual } from "node:crypto";
 import { loadRelayConfig, type RelayConfig } from "./config.js";
 import { ChiefLedger, applyResult, blockSecret, cardSummary, closeChiefIssue, deliverChiefRound, getChiefIssue,
-  idPattern, tsPattern, unsafeOwnerText, type ChiefResult } from "./chief-ledger.js";
-import { detailText, formatDetailMrkdwn, redactSensitiveLinks, showThreadStatus, stageLimit, syncCard, updateProgressCard } from "./chief-dm.js";
+  idPattern, tsPattern, unsafeOwnerText, type ChiefResult, type LedgerItem } from "./chief-ledger.js";
+import { detailText, formatDetailMrkdwn, redactSensitiveLinks, sendThreadReply, showThreadStatus, stageLimit, syncCard, updateProgressCard } from "./chief-dm.js";
 import { getIssue } from "./multica-api.js";
 import { digest } from "./thread-router.js";
 import { beforeDeadline, startChief } from "./chief.js";
@@ -41,6 +41,24 @@ function validResult(data: Report, review: boolean) {
     ["approved", "blocked", "not_review"].includes(data.outcome) && !data.draftReply && !data.tier;
   return typeof data.id === "string" && idPattern.test(data.id) && Number.isSafeInteger(data.revision) &&
     !data.outcome && typeof data.tier === "string" && ["semi", "manual", "fyi"].includes(data.tier);
+}
+
+// Only the signed Owner mention for this round can publish. DM notes and handoffs retain entryType.
+async function deliverResultCard(c: RelayConfig, ledger: ChiefLedger, item: LedgerItem, fetchImpl: typeof fetch,
+  originalDraft?: string) {
+  await syncCard(c, ledger, item, fetchImpl);
+  if (!originalDraft || originalDraft !== item.draftReply || item.tier === "manual") return;
+  if (item.autoReplyRevision !== item.revision || item.requesterId !== c.ownerSlackUserId ||
+      item.ownerMessage?.channel !== item.channelId || item.ownerMessage.stamp !== item.messageTs ||
+      item.threadReply !== "eligible" || !item.dmChannelId || !item.dmMessageTs) return;
+  try {
+    await sendThreadReply(c, ledger, item, digest(originalDraft), fetchImpl, true);
+  } catch {
+    // The DM result is committed. Repair only from durable state, never infer a successful POST.
+    console.warn("chief_auto_reply_failed");
+    const saved = await ledger.get(item.id).catch(() => undefined);
+    if (saved) await updateProgressCard(c, saved, fetchImpl).catch(() => undefined);
+  }
 }
 
 export async function chiefCallback(request: Request, env: NodeJS.ProcessEnv = process.env,
@@ -109,13 +127,11 @@ export async function chiefCallback(request: Request, env: NodeJS.ProcessEnv = p
       if (item.resultHash !== hash) {
         if (item.executor !== (review ? "review" : "chief") || item.multicaIssueId !== data.issueId ||
             (!review && item.revision !== data.revision)) return reject(409);
-        if (!review && item.status === "open" && item.commentingRevision === item.revision && item.pendingCommentHash) {
-          await deliverChiefRound(c, ledger, item, bounded);
-        } else {
-          if (item.status !== "running") return reject(409);
-          if (review) await getIssue(c, data.issueId, bounded);
-          else await getChiefIssue(c, data.issueId, bounded);
-        }
+        const recovering = !review && item.status === "open" && item.commentingRevision === item.revision && item.pendingCommentHash;
+        if (item.status !== "running" && !recovering) return reject(409);
+        if (review) await getIssue(c, data.issueId, bounded);
+        else if ((await getChiefIssue(c, data.issueId, bounded)).terminal) return reject(409);
+        if (recovering) await deliverChiefRound(c, ledger, item, bounded);
         if (cardSummary(data.summary, c) === undefined || formatDetailMrkdwn(detailText(data), c) === undefined)
           blockSecret(item);
         else applyResult(item, { ...data, summary: redactSensitiveLinks(data.summary, c),
@@ -136,7 +152,8 @@ export async function chiefCallback(request: Request, env: NodeJS.ProcessEnv = p
       const starting = item.status === "open";
       if (starting) await startChief(c, ledger, item, bounded);
       if (item.status !== "running") await showThreadStatus(c, item, bounded);
-      await Promise.all([syncCard(c, ledger, item, bounded), closeChiefIssue(c, item, bounded)]);
+      await deliverResultCard(c, ledger, item, bounded, data.draftReply);
+      await closeChiefIssue(c, item, bounded);
       if (starting && item.status === "running") await showThreadStatus(c, item, bounded);
       return Response.json({ accepted: true, status: item.status, blocked: !!item.blocked });
     });
